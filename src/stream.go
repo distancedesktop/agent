@@ -206,7 +206,21 @@ func teardown() {
 	}
 	ss := state
 	if ss.input != nil {
-		ss.input.Close()
+		// Close releases held keys over Xlib; if the X server died without
+		// anyone noticing yet, the first call into the dead connection
+		// parks its goroutine in libX11's fatal-error path — so close on a
+		// detached goroutine and don't wait forever rather than parking
+		// teardown (and stateMu with it).
+		closed := make(chan struct{})
+		go func() {
+			ss.input.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(250 * time.Millisecond):
+			log.Printf("teardown: input close did not return; abandoning it")
+		}
 	}
 	log.Printf("teardown: stopping stream")
 
