@@ -80,7 +80,10 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 		stopPub:     pubCancel,
 		streamStart: time.Now(),
 		owner:       caller,
+		inputCh:     make(chan input.Event, 256),
+		inputCtx:    pubCtx,
 	}
+	state.startInputWorkerLocked(pubCtx)
 
 	state.subscribers[caller] = struct{}{}
 	state.geometry = input.Geometry{Width: stream.Width(), Height: stream.Height()}
@@ -147,6 +150,15 @@ func publishStream(ctx context.Context, ss *streamState) {
 	for chunk := range ss.stream.Chunks() {
 		if ctx.Err() != nil {
 			return
+		}
+		if chunk.Restart {
+			log.Printf("publishStream: capture restarted; holding subscribers until next keyframe")
+			ss.subMu.Lock()
+			for sub := range ss.subscribers {
+				sub.needKey = true
+			}
+			ss.subMu.Unlock()
+			continue
 		}
 		if chunk.AccessUnit {
 			publish(chunk.Data, chunk.Keyframe)

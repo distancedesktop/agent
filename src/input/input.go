@@ -1,9 +1,22 @@
 package input
 
 import (
+	"errors"
 	"fmt"
 	"math"
 )
+
+// ErrDisconnected means the injector's connection to the display server is
+// permanently broken; the injector must be abandoned, not closed.
+var ErrDisconnected = errors.New("display server connection lost")
+
+// InjectorDead reports whether the injector's connection broke. A dead
+// injector must never be used or closed: on Linux the first call into the
+// dead X connection parks its goroutine inside libX11's fatal-error path.
+func InjectorDead(i Injector) bool {
+	d, ok := i.(interface{ Dead() bool })
+	return ok && d.Dead()
+}
 
 type Injector interface {
 	Mouse(dx, dy int) error
