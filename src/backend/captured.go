@@ -389,7 +389,8 @@ func (s *capturedStream) run(first *child) {
 	c := first
 	for {
 		death := make(chan string, 1)
-		go s.pump(c, death)
+		pumpDone := make(chan struct{})
+		go s.pump(c, death, pumpDone)
 		go func(c *child) {
 			if msg, ok := <-c.stopped; ok && msg != "" {
 				select {
@@ -401,16 +402,21 @@ func (s *capturedStream) run(first *child) {
 		var why string
 		select {
 		case <-s.done:
+			// pump is the only chunks sender; wait for it before the
+			// deferred close(chunks), or a frame in flight panics.
+			<-pumpDone
 			return
 		case why = <-death:
 		}
 		select {
 		case <-s.done:
+			<-pumpDone
 			return
 		default:
 		}
 		log.Printf("captured: child lost (%s); restarting capture", why)
 		c.close()
+		<-pumpDone
 		// captured only sends IDRs on request, so decoders can only resync at
 		// the next requested keyframe: tell consumers, then ask the new child.
 		select {
@@ -468,7 +474,8 @@ const (
 
 // pump turns one child's media records into chunks until the child goes
 // away, then reports the death.
-func (s *capturedStream) pump(c *child, death chan<- string) {
+func (s *capturedStream) pump(c *child, death chan<- string, pumpDone chan<- struct{}) {
+	defer close(pumpDone)
 	gone := func(msg string) {
 		select {
 		case death <- msg:
