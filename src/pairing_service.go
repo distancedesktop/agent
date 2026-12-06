@@ -230,11 +230,7 @@ func (s *pairingService) handlePairStart(w http.ResponseWriter, r *http.Request)
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	window, err := loadPairingWindow(s.dir)
-	if err != nil {
-		s.pairError(w)
-		return
-	}
+	window, windowErr := loadPairingWindow(s.dir)
 	pakeA, err := decodeB64Field(req.PakeMsgA, 32)
 	if err != nil || len(pakeA) != 32 || strings.TrimSpace(req.ClientName) == "" || len(req.ClientName) > 128 {
 		s.pairError(w)
@@ -242,6 +238,19 @@ func (s *pairingService) handlePairStart(w http.ResponseWriter, r *http.Request)
 	}
 	s.mu.Lock()
 	s.cleanupLocked(time.Now())
+	if windowErr != nil {
+		// Sessions cannot finish without an active pairing window. Do not let
+		// abandoned pre-authentication state keep the bound full after it closes.
+		clear(s.sessions)
+		s.mu.Unlock()
+		s.pairError(w)
+		return
+	}
+	for id, sess := range s.sessions {
+		if sess.windowID != window.ID {
+			delete(s.sessions, id)
+		}
+	}
 	if len(s.sessions) >= maxPairingSessions {
 		s.mu.Unlock()
 		s.pairError(w)

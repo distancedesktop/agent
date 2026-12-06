@@ -377,6 +377,24 @@ func TestPairingStartsAreBounded(t *testing.T) {
 	if got != maxPairingSessions {
 		t.Fatalf("retained sessions = %d, want bound %d", got, maxPairingSessions)
 	}
+
+	if _, _, err := createPairingWindow(dir); err != nil {
+		t.Fatal(err)
+	}
+	var start pairStartResponse
+	rsp, raw := postJSON(t, srv.Client(), srv.URL+"/pair/v1/start", pairStartRequest{
+		PakeMsgA:   b64.EncodeToString(msgA),
+		ClientName: "replacement window",
+	}, &start)
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("replacement window start status %d: %s", rsp.StatusCode, raw)
+	}
+	svc.mu.Lock()
+	got = len(svc.sessions)
+	svc.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("replacement window retained sessions = %d, want 1", got)
+	}
 }
 
 func TestDeviceNameTerminalControlsAreSanitized(t *testing.T) {
