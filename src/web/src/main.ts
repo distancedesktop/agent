@@ -101,7 +101,7 @@ window.addEventListener('keydown', (e) => {
 const deps: ConnectDeps = {
   connectAndList: (payload: ConnectPayload) =>
     new Promise<Display[]>((resolve, reject) => {
-      const url = wtUrl(payload.host, payload.port ?? 52020, payload.token)
+      const url = wtUrl(payload.host, payload.port ?? 52020, payload.ticket)
       transport
         .connect({ url, fingerprintHex: payload.fingerprint })
         .then(() => {
@@ -120,7 +120,6 @@ const deps: ConnectDeps = {
   startStream: (displayId: number) => {
     transport.start(displayId, { fps: REQUESTED_FPS })
   },
-  onConnected: (payload) => connectScreen.saveRecent(payload)
 }
 
 const connectScreen = new ConnectScreen(connectEl, deps)

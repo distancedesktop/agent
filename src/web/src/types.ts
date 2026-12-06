@@ -50,11 +50,11 @@ export interface VideoFrameRecord {
   data: Uint8Array
 }
 
-// Connect payload encoded in a QR / paste blob.
+// Runtime connection payload produced after pairing/authentication.
 export interface ConnectPayload {
   host: string
   port?: number
   fingerprint: string
-  token: string
+  ticket: string
   label?: string
 }

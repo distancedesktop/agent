@@ -31,13 +31,35 @@ func tokenReaders() ([]*windows.SID, error) {
 }
 
 func restrictTokenFile(path string) error {
+	return restrictTokenFileWithSIDs(path, nil)
+}
+
+// restrictTokenFileWithSIDs is restrictTokenFile plus extra trustee SID
+// strings. Device-store locks include the store owner so an elevated CLI run
+// against another user's config does not lock the owner's agent out.
+func restrictTokenFileWithSIDs(path string, extraSIDs []string) error {
 	sids, err := tokenReaders()
 	if err != nil {
 		return err
 	}
-	sddl := "D:P"
+	seen := map[string]bool{}
+	sidStrings := []string{}
 	for _, sid := range sids {
-		sddl += "(A;;FA;;;" + sid.String() + ")"
+		text := sid.String()
+		if !seen[text] {
+			seen[text] = true
+			sidStrings = append(sidStrings, text)
+		}
+	}
+	for _, text := range extraSIDs {
+		if !seen[text] {
+			seen[text] = true
+			sidStrings = append(sidStrings, text)
+		}
+	}
+	sddl := "D:P"
+	for _, sid := range sidStrings {
+		sddl += "(A;;FA;;;" + sid + ")"
 	}
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
