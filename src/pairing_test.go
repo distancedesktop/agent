@@ -241,7 +241,10 @@ func TestDeviceStoreIsPrivateAndRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, ok := again.lookupDevice(d.DeviceID)
+	got, _, ok, err := again.lookupDevice(d.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok || got.Name != "laptop" {
 		t.Fatalf("device did not round-trip: %+v ok=%v", got, ok)
 	}
@@ -275,12 +278,36 @@ func TestDeviceStoreObservesExternalRevocation(t *testing.T) {
 	if !removed {
 		t.Fatal("CLI did not revoke device")
 	}
-	if _, _, ok := running.lookupDevice(d.DeviceID); ok {
+	if _, _, ok, err := running.lookupDevice(d.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if ok {
 		t.Fatal("running store kept externally revoked device")
 	}
 	running.touchDevice(d.DeviceID)
-	if _, _, ok := cli.lookupDevice(d.DeviceID); ok {
+	if _, _, ok, err := cli.lookupDevice(d.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if ok {
 		t.Fatal("stale running store resurrected revoked device")
+	}
+}
+
+func TestAuthChallengeStoreErrorIsNotRevocation(t *testing.T) {
+	svc, dir := newTestPairingService(t)
+	srv := startPairingHTTPServer(t, svc)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := svc.store.addDevice(pub, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deviceStorePath(dir), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rsp, _ := postJSON(t, srv.Client(), srv.URL+"/auth/v1/challenge", authChallengeRequest{DeviceID: device.DeviceID}, nil)
+	if rsp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("store error status = %d, want %d", rsp.StatusCode, http.StatusServiceUnavailable)
 	}
 }
 

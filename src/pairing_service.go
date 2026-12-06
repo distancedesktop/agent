@@ -419,7 +419,10 @@ func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Requ
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if _, _, ok := s.store.lookupDevice(req.DeviceID); !ok {
+	if _, _, ok, err := s.store.lookupDevice(req.DeviceID); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "device store unavailable"})
+		return
+	} else if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown device"})
 		return
 	}
@@ -456,7 +459,11 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	_, clientPub, ok := s.store.lookupDevice(req.DeviceID)
+	_, clientPub, ok, err := s.store.lookupDevice(req.DeviceID)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "device store unavailable"})
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown device"})
 		return
@@ -515,7 +522,9 @@ func (s *pairingService) consumeTicket(ticket string) bool {
 	if !ok || time.Now().After(t.expires) {
 		return false
 	}
-	if _, _, ok := s.store.lookupDevice(t.deviceID); !ok {
+	if _, _, ok, err := s.store.lookupDevice(t.deviceID); err != nil {
+		return false
+	} else if !ok {
 		delete(s.tickets, ticket)
 		return false
 	}

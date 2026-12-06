@@ -216,7 +216,7 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 	return d, err
 }
 
-func (s *deviceStore) lookupDevice(id string) (pairedDevice, ed25519.PublicKey, bool) {
+func (s *deviceStore) lookupDevice(id string) (pairedDevice, ed25519.PublicKey, bool, error) {
 	var d pairedDevice
 	var pub ed25519.PublicKey
 	found := false
@@ -234,9 +234,9 @@ func (s *deviceStore) lookupDevice(id string) (pairedDevice, ed25519.PublicKey, 
 		found = true
 		return nil
 	}); err != nil {
-		return pairedDevice{}, nil, false
+		return pairedDevice{}, nil, false, err
 	}
-	return d, pub, found
+	return d, pub, found, nil
 }
 
 func (s *deviceStore) touchDevice(id string) {
