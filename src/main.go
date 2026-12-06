@@ -325,6 +325,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen udp %s: %v", *addr, err)
 	}
+	boundWTPort := udpAddr.Port
+	if localAddr, ok := udpConn.LocalAddr().(*net.UDPAddr); ok {
+		boundWTPort = localAddr.Port
+	}
 
 	go func() {
 		log.Printf("WebTransport on udp://%s", *addr)
@@ -335,7 +339,7 @@ func main() {
 
 	if cm != nil {
 		go certRotationLoop(cm)
-		go startWebUI(*webAddr, cm, pairing, udpAddr.Port)
+		go startWebUI(*webAddr, cm, pairing, boundWTPort)
 	}
 
 	sig := make(chan os.Signal, 1)
