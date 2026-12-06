@@ -48,6 +48,11 @@ type streamState struct {
 	input      *input.Controller
 	inputTried bool
 	inputErr   error
+	inputTryAt time.Time
+	inputReconnect bool
+	inputCh    chan input.Event
+	inputCtx   context.Context
+	inputStop  context.CancelFunc
 }
 
 var (

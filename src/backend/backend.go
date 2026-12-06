@@ -38,6 +38,10 @@ type H264Chunk struct {
 	// AccessUnit is set when Data is exactly one access unit, so it can skip
 	// the framer.
 	AccessUnit bool
+	// Restart marks a synthetic chunk (no Data) emitted when the backend
+	// restarted its capture after a failure; decoders must wait for the
+	// next keyframe.
+	Restart bool
 }
 
 // KeyframeRequester is implemented by streams that can produce an IDR on

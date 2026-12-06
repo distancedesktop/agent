@@ -183,7 +183,17 @@ activeBackend (chosen via --backend at startup):
 2. Send `{"type":"stream-ended"}` to all subscribers → close all sessions
 3. Set `state = nil`
 
-A `stopped` notification from captured (capture or encoder failure) tears the stream down the same way.
+When the captured child dies or reports `stopped` (e.g. the X server it
+captures went away), the agent respawns it with backoff instead of tearing
+the stream down: subscribers are held at the next keyframe, which the new
+child is asked for, and capture resumes when the display server returns.
+The stream only ends on owner stop/disconnect or the last subscriber leaving.
+
+Linux input survives X server restarts the same way: libX11's IO error
+handler cannot return without exiting the process, so it marks the
+connection dead and parks its goroutine. Injection runs on a dedicated,
+replaceable worker goroutine; a dead injector is abandoned (never closed)
+and the next input event builds a fresh injector once the server is back.
 
 ### Owner disconnect
 - If the client that started the stream (the owner) sends `stop` or disconnects, the stream is torn down and the other subscribers receive `stream-ended`

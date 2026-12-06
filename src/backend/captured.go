@@ -46,14 +46,15 @@ func (b *CapturedBackend) bin() string {
 
 // child is one running captured process.
 type child struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	media   *os.File
-	mu      sync.Mutex
-	id      int
-	wait    map[int]chan rpcReply
-	closed  bool
-	stopped chan string // stopped notifications
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	media     *os.File
+	mu        sync.Mutex
+	id        int
+	wait      map[int]chan rpcReply
+	closed    bool
+	stopped   chan string // stopped notifications
+	closeOnce sync.Once
 }
 
 type rpcReply struct {
@@ -180,18 +181,20 @@ func (c *child) call(ctx context.Context, method string, params, out any) error 
 
 // close ends the child: closing stdin makes captured exit; kill if it doesn't.
 func (c *child) close() {
-	c.stdin.Close()
-	done := make(chan struct{})
-	go func() { c.cmd.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		c.cmd.Process.Kill()
-		<-done
-	}
-	if c.media != nil {
-		c.media.Close()
-	}
+	c.closeOnce.Do(func() {
+		c.stdin.Close()
+		done := make(chan struct{})
+		go func() { c.cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			c.cmd.Process.Kill()
+			<-done
+		}
+		if c.media != nil {
+			c.media.Close()
+		}
+	})
 }
 
 // ListDisplays returns the displays of the configured pipeline, or with
@@ -244,16 +247,23 @@ func (b *CapturedBackend) pipeline() string {
 	return "auto"
 }
 
-// capturedStream is one captured child streaming encoded video.
+// capturedStream is one logical captured stream. The child process is
+// respawned when it dies (e.g. the X server it captures went away and came
+// back); the stream only ends on Close or when restarts keep failing before
+// a single frame arrives.
 type capturedStream struct {
-	c      *child
+	b      *CapturedBackend
 	req    StartRequest
+	params map[string]any
 	width  int
 	height int
 	codec  string
 	chunks chan H264Chunk
 	done   chan struct{}
 	once   sync.Once
+
+	mu sync.Mutex
+	c  *child // current child, swapped on restart
 }
 
 func (s *capturedStream) Chunks() <-chan H264Chunk { return s.chunks }
@@ -265,25 +275,68 @@ func (s *capturedStream) Codec() string            { return s.codec }
 func (s *capturedStream) Close() error {
 	s.once.Do(func() {
 		close(s.done)
-		s.c.close()
+		if c := s.current(); c != nil {
+			c.close()
+		}
 	})
 	return nil
 }
 
+func (s *capturedStream) current() *child {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.c
+}
+
+func (s *capturedStream) swap(c *child) {
+	s.mu.Lock()
+	s.c = c
+	s.mu.Unlock()
+}
+
 // RequestKeyframe asks for an IDR on the next frame, for late joiners.
 func (s *capturedStream) RequestKeyframe() {
+	c := s.current()
+	if c == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := s.c.call(ctx, "set", map[string]any{"video.keyframe": true}, nil); err != nil {
+	if err := c.call(ctx, "set", map[string]any{"video.keyframe": true}, nil); err != nil {
 		log.Printf("captured: keyframe: %v", err)
 	}
 }
 
 // SetBitrate changes the target bitrate while streaming.
 func (s *capturedStream) SetBitrate(bps int) error {
+	c := s.current()
+	if c == nil {
+		return errors.New("captured not running")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return s.c.call(ctx, "set", map[string]any{"video.bitrate": bps}, nil)
+	return c.call(ctx, "set", map[string]any{"video.bitrate": bps}, nil)
+}
+
+// spawnStart spawns captured and starts capture+encode on it.
+func (b *CapturedBackend) spawnStart(ctx context.Context, req StartRequest, params map[string]any) (*child, [2]int, error) {
+	var size [2]int
+	c, err := b.spawn(true)
+	if err != nil {
+		return nil, size, err
+	}
+	var res struct {
+		Pipeline string `json:"video.active_pipeline"`
+		Encoder  string `json:"video.active_encoder"`
+		HW       string `json:"video.hw"`
+		Size     [2]int `json:"video.size"`
+	}
+	if err := c.call(ctx, "start", params, &res); err != nil {
+		c.close()
+		return nil, size, err
+	}
+	log.Printf("captured: %s %dx%d@%d with %s (hw %q)", res.Pipeline, res.Size[0], res.Size[1], req.FPS, res.Encoder, res.HW)
+	return c, res.Size, nil
 }
 
 // StartStream spawns captured, starts capture+encode and forwards its access
@@ -294,10 +347,6 @@ func (b *CapturedBackend) StartStream(ctx context.Context, req StartRequest) (St
 	}
 	if req.Codec == "" {
 		req.Codec = "h264"
-	}
-	c, err := b.spawn(true)
-	if err != nil {
-		return nil, err
 	}
 	params := map[string]any{
 		"display":     req.DisplayID,
@@ -314,34 +363,106 @@ func (b *CapturedBackend) StartStream(ctx context.Context, req StartRequest) (St
 		}
 		params[k] = v
 	}
-	var res struct {
-		Pipeline string `json:"video.active_pipeline"`
-		Encoder  string `json:"video.active_encoder"`
-		HW       string `json:"video.hw"`
-		Size     [2]int `json:"video.size"`
-	}
-	if err := c.call(ctx, "start", params, &res); err != nil {
-		c.close()
+	c, size, err := b.spawnStart(ctx, req, params)
+	if err != nil {
 		return nil, err
 	}
-	log.Printf("captured: %s %dx%d@%d with %s (hw %q)", res.Pipeline, res.Size[0], res.Size[1], req.FPS, res.Encoder, res.HW)
 	s := &capturedStream{
-		c:      c,
+		b:      b,
 		req:    req,
-		width:  res.Size[0],
-		height: res.Size[1],
+		params: params,
+		width:  size[0],
+		height: size[1],
 		codec:  req.Codec,
 		chunks: make(chan H264Chunk, 128),
 		done:   make(chan struct{}),
 	}
-	go func() {
-		if msg := <-c.stopped; msg != "" {
-			log.Printf("captured: stream stopped: %s", msg)
-			s.Close()
-		}
-	}()
-	go s.readMedia()
+	s.c = c
+	go s.run(c)
 	return s, nil
+}
+
+// run forwards access units from the child, respawning it when it dies for
+// as long as the stream is open. The chunks channel closes only on Close.
+func (s *capturedStream) run(first *child) {
+	defer close(s.chunks)
+	c := first
+	for {
+		death := make(chan string, 1)
+		pumpDone := make(chan struct{})
+		go s.pump(c, death, pumpDone)
+		go func(c *child) {
+			if msg, ok := <-c.stopped; ok && msg != "" {
+				select {
+				case death <- "stopped: " + msg:
+				default:
+				}
+			}
+		}(c)
+		var why string
+		select {
+		case <-s.done:
+			// pump is the only chunks sender; wait for it before the
+			// deferred close(chunks), or a frame in flight panics.
+			<-pumpDone
+			return
+		case why = <-death:
+		}
+		select {
+		case <-s.done:
+			<-pumpDone
+			return
+		default:
+		}
+		log.Printf("captured: child lost (%s); restarting capture", why)
+		c.close()
+		<-pumpDone
+		// captured only sends IDRs on request, so decoders can only resync at
+		// the next requested keyframe: tell consumers, then ask the new child.
+		select {
+		case s.chunks <- H264Chunk{Restart: true}:
+		case <-s.done:
+			return
+		}
+		nc, err := s.respawn()
+		if nc == nil {
+			return // Closed while respawning
+		}
+		c = nc
+		s.swap(c)
+		if err == nil {
+			log.Printf("captured: capture restarted")
+		}
+		s.RequestKeyframe()
+	}
+}
+
+// respawn tries to start a fresh child until it succeeds or the stream is
+// closed, backing off to at most 2 s between attempts.
+func (s *capturedStream) respawn() (*child, error) {
+	backoff := 300 * time.Millisecond
+	var err error
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var nc *child
+		nc, _, err = s.b.spawnStart(ctx, s.req, s.params)
+		cancel()
+		if err == nil {
+			return nc, nil
+		}
+		select {
+		case <-s.done:
+			return nil, err
+		case <-time.After(backoff):
+		}
+		log.Printf("captured: restart failed (%v); retrying", err)
+		if backoff < 2*time.Second {
+			backoff *= 2
+			if backoff > 2*time.Second {
+				backoff = 2 * time.Second
+			}
+		}
+	}
 }
 
 const (
@@ -351,23 +472,31 @@ const (
 	maxRecord = 64 << 20
 )
 
-// readMedia turns media records into chunks until captured goes away.
-func (s *capturedStream) readMedia() {
-	defer close(s.chunks)
-	defer s.Close()
-	r := bufio.NewReaderSize(s.c.media, 1<<20)
+// pump turns one child's media records into chunks until the child goes
+// away, then reports the death.
+func (s *capturedStream) pump(c *child, death chan<- string, pumpDone chan<- struct{}) {
+	defer close(pumpDone)
+	gone := func(msg string) {
+		select {
+		case death <- msg:
+		default:
+		}
+	}
+	r := bufio.NewReaderSize(c.media, 1<<20)
 	var hdr [16]byte
 	for {
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			gone(fmt.Sprintf("media: %v", err))
 			return
 		}
 		n := binary.BigEndian.Uint32(hdr[0:])
 		if n > maxRecord {
-			log.Printf("captured: record of %d bytes, giving up", n)
+			gone(fmt.Sprintf("record of %d bytes", n))
 			return
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(r, buf); err != nil {
+			gone(fmt.Sprintf("media: %v", err))
 			return
 		}
 		switch hdr[4] {

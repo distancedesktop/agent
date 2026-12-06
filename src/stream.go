@@ -80,7 +80,10 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 		stopPub:     pubCancel,
 		streamStart: time.Now(),
 		owner:       caller,
+		inputCh:     make(chan input.Event, 256),
+		inputCtx:    pubCtx,
 	}
+	state.startInputWorkerLocked(pubCtx)
 
 	state.subscribers[caller] = struct{}{}
 	state.geometry = input.Geometry{Width: stream.Width(), Height: stream.Height()}
@@ -148,6 +151,15 @@ func publishStream(ctx context.Context, ss *streamState) {
 		if ctx.Err() != nil {
 			return
 		}
+		if chunk.Restart {
+			log.Printf("publishStream: capture restarted; holding subscribers until next keyframe")
+			ss.subMu.Lock()
+			for sub := range ss.subscribers {
+				sub.needKey = true
+			}
+			ss.subMu.Unlock()
+			continue
+		}
 		if chunk.AccessUnit {
 			publish(chunk.Data, chunk.Keyframe)
 			continue
@@ -194,7 +206,21 @@ func teardown() {
 	}
 	ss := state
 	if ss.input != nil {
-		ss.input.Close()
+		// Close releases held keys over Xlib; if the X server died without
+		// anyone noticing yet, the first call into the dead connection
+		// parks its goroutine in libX11's fatal-error path — so close on a
+		// detached goroutine and don't wait forever rather than parking
+		// teardown (and stateMu with it).
+		closed := make(chan struct{})
+		go func() {
+			ss.input.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(250 * time.Millisecond):
+			log.Printf("teardown: input close did not return; abandoning it")
+		}
 	}
 	log.Printf("teardown: stopping stream")
 
