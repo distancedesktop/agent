@@ -25,6 +25,7 @@ type pairedTestDevice struct {
 	name      string
 	agentPub  ed25519.PublicKey
 	agentSPKI []byte
+	agentCert []byte
 }
 
 func pairTestDevice(t *testing.T, client *http.Client, baseURL, code, name string) *pairedTestDevice {
@@ -91,7 +92,7 @@ func pairTestDevice(t *testing.T, client *http.Client, baseURL, code, name strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plaintext) != ed25519.PublicKeySize+sha256.Size {
+	if len(plaintext) != ed25519.PublicKeySize+2*sha256.Size {
 		t.Fatalf("agent sealed plaintext length %d", len(plaintext))
 	}
 	d := &pairedTestDevice{
@@ -100,7 +101,8 @@ func pairTestDevice(t *testing.T, client *http.Client, baseURL, code, name strin
 		id:        deviceIDForPublicKey(pub),
 		name:      name,
 		agentPub:  ed25519.PublicKey(append([]byte(nil), plaintext[:ed25519.PublicKeySize]...)),
-		agentSPKI: append([]byte(nil), plaintext[ed25519.PublicKeySize:]...),
+		agentSPKI: append([]byte(nil), plaintext[ed25519.PublicKeySize:ed25519.PublicKeySize+sha256.Size]...),
+		agentCert: append([]byte(nil), plaintext[ed25519.PublicKeySize+sha256.Size:]...),
 	}
 	return d
 }
@@ -116,8 +118,9 @@ func authenticateTestDevice(t *testing.T, client *http.Client, baseURL string, d
 		t.Fatal("auth response missing TLS peer certificate")
 	}
 	spki := sha256.Sum256(rsp.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
-	if !bytes.Equal(spki[:], d.agentSPKI) {
-		t.Fatalf("agent SPKI changed unexpectedly: got %x want %x", spki, d.agentSPKI)
+	certHash := sha256.Sum256(rsp.TLS.PeerCertificates[0].Raw)
+	if !bytes.Equal(spki[:], d.agentSPKI) || !bytes.Equal(certHash[:], d.agentCert) {
+		t.Fatalf("agent certificate changed unexpectedly: got spki %x cert %x", spki, certHash)
 	}
 	nonce, err := b64.DecodeString(ch.Nonce)
 	if err != nil {
@@ -127,10 +130,10 @@ func authenticateTestDevice(t *testing.T, client *http.Client, baseURL string, d
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ed25519.Verify(d.agentPub, authSignMessage(nonce, spki[:]), agentSig) {
+	if !ed25519.Verify(d.agentPub, authSignMessage(nonce, d.agentSPKI, d.agentCert), agentSig) {
 		t.Fatalf("invalid agent signature in challenge: %s", raw)
 	}
-	sig := ed25519.Sign(d.priv, authSignMessage(nonce, spki[:]))
+	sig := ed25519.Sign(d.priv, authSignMessage(nonce, d.agentSPKI, d.agentCert))
 	var out authResponse
 	rsp, raw = postJSON(t, client, baseURL+"/auth/v1/response", authResponseRequest{
 		DeviceID: d.id,
@@ -156,7 +159,7 @@ func startE2EAgent(t *testing.T, dir string) (webBase, wtBase string, svc *pairi
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc = newPairingService(dir, store, certManagerSPKIHash(cm))
+	svc = newPairingService(dir, store, certManagerSPKIHash(cm), certManagerCertHash(cm))
 
 	up := &webtransport.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	wtMux := http.NewServeMux()

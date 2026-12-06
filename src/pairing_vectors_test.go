@@ -34,6 +34,11 @@ type pairingVectorFile struct {
 	ClientPubkey       string `json:"client_pubkey"`
 	AgentPubkey        string `json:"agent_pubkey"`
 	AgentSPKIHash      string `json:"agent_tls_cert_spki_sha256_hex"`
+	AgentCertHash      string `json:"agent_tls_cert_sha256_hex"`
+	AuthNonce          string `json:"auth_nonce_hex"`
+	AuthMessage        string `json:"auth_message_hex"`
+	AgentAuthSig       string `json:"agent_auth_sig"`
+	ClientAuthSig      string `json:"client_auth_sig"`
 	ConfirmA           string `json:"confirm_A"`
 	ConfirmB           string `json:"confirm_B"`
 	SealedClient       string `json:"sealed_client"`
@@ -57,6 +62,8 @@ func computePairingVector(t *testing.T) pairingVectorFile {
 	clientNonce := fixedBytes(12, 0xa0)
 	agentNonce := fixedBytes(12, 0xb0)
 	spki := fixedBytes(32, 0xc0)
+	certHash := fixedBytes(32, 0xd0)
+	authNonce := fixedBytes(32, 0xe0)
 	clientPriv := ed25519.NewKeyFromSeed(clientSeed)
 	agentPriv := ed25519.NewKeyFromSeed(agentSeed)
 	clientPub := clientPriv.Public().(ed25519.PublicKey)
@@ -95,7 +102,7 @@ func computePairingVector(t *testing.T) pairingVectorFile {
 	confirmA := confirmationMAC(kc, "A", transcript)
 	confirmB := confirmationMAC(kc, "B", transcript)
 	clientPlaintext := append(append([]byte(nil), clientPub...), []byte(name)...)
-	agentPlaintext := append(append([]byte(nil), agentPub...), spki...)
+	agentPlaintext := append(append(append([]byte(nil), agentPub...), spki...), certHash...)
 	sealedClient, err := sealBoxWithNonce(ks, clientNonce, clientPlaintext)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +111,9 @@ func computePairingVector(t *testing.T) pairingVectorFile {
 	if err != nil {
 		t.Fatal(err)
 	}
+	authMessage := authSignMessage(authNonce, spki, certHash)
+	agentAuthSig := ed25519.Sign(agentPriv, authMessage)
+	clientAuthSig := ed25519.Sign(clientPriv, authMessage)
 
 	return pairingVectorFile{
 		Description:        "distance-pair-v1 SPAKE2-edwards25519 interop vector",
@@ -129,6 +139,11 @@ func computePairingVector(t *testing.T) pairingVectorFile {
 		ClientPubkey:       b64.EncodeToString(clientPub),
 		AgentPubkey:        b64.EncodeToString(agentPub),
 		AgentSPKIHash:      hex.EncodeToString(spki),
+		AgentCertHash:      hex.EncodeToString(certHash),
+		AuthNonce:          hex.EncodeToString(authNonce),
+		AuthMessage:        hex.EncodeToString(authMessage),
+		AgentAuthSig:       b64.EncodeToString(agentAuthSig),
+		ClientAuthSig:      b64.EncodeToString(clientAuthSig),
 		ConfirmA:           b64.EncodeToString(confirmA),
 		ConfirmB:           b64.EncodeToString(confirmB),
 		SealedClient:       b64.EncodeToString(sealedClient),

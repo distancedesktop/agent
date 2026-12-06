@@ -80,7 +80,8 @@ func newTestPairingService(t *testing.T) (*pairingService, string) {
 		t.Fatal(err)
 	}
 	spki := bytes.Repeat([]byte{7}, sha256.Size)
-	return newPairingService(dir, store, func() []byte { return spki }), dir
+	certHash := bytes.Repeat([]byte{8}, sha256.Size)
+	return newPairingService(dir, store, func() []byte { return spki }, func() []byte { return certHash }), dir
 }
 
 func startPairingHTTPServer(t *testing.T, svc *pairingService) *httptest.Server {
@@ -450,7 +451,7 @@ func TestDeviceNameTerminalControlsAreSanitized(t *testing.T) {
 	}
 }
 
-func TestAuthResponseUsesChallengeSPKIAfterRotation(t *testing.T) {
+func TestAuthResponseRejectedAfterCertificateRotation(t *testing.T) {
 	dir := t.TempDir()
 	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
 	if err != nil {
@@ -458,8 +459,11 @@ func TestAuthResponseUsesChallengeSPKIAfterRotation(t *testing.T) {
 	}
 	oldSPKI := bytes.Repeat([]byte{1}, sha256.Size)
 	newSPKI := bytes.Repeat([]byte{2}, sha256.Size)
-	current := oldSPKI
-	svc := newPairingService(dir, store, func() []byte { return current })
+	oldCert := bytes.Repeat([]byte{3}, sha256.Size)
+	newCert := bytes.Repeat([]byte{4}, sha256.Size)
+	currentSPKI := oldSPKI
+	currentCert := oldCert
+	svc := newPairingService(dir, store, func() []byte { return currentSPKI }, func() []byte { return currentCert })
 	srv := startPairingHTTPServer(t, svc)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -474,21 +478,19 @@ func TestAuthResponseUsesChallengeSPKIAfterRotation(t *testing.T) {
 	if rsp.StatusCode != http.StatusOK {
 		t.Fatalf("challenge status %d: %s", rsp.StatusCode, raw)
 	}
-	current = newSPKI
+	currentSPKI = newSPKI
+	currentCert = newCert
 	nonce, err := b64.DecodeString(ch.Nonce)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig := ed25519.Sign(priv, authSignMessage(nonce, oldSPKI))
+	sig := ed25519.Sign(priv, authSignMessage(nonce, oldSPKI, oldCert))
 	var out authResponse
-	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
+	rsp, _ = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
 		DeviceID: d.DeviceID,
 		Sig:      b64.EncodeToString(sig),
 	}, &out)
-	if rsp.StatusCode != http.StatusOK {
-		t.Fatalf("response after rotation status %d: %s", rsp.StatusCode, raw)
-	}
-	if out.Ticket == "" {
-		t.Fatal("empty ticket after rotation")
+	if rsp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("response after rotation status %d, want %d", rsp.StatusCode, http.StatusUnauthorized)
 	}
 }

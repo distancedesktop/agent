@@ -223,6 +223,7 @@ func main() {
 	var tlsConfig *tls.Config
 	var cm *certManager
 	var spkiHash func() []byte
+	var certHash func() []byte
 
 	if *customCert != "" && *customKey != "" {
 		cer, err := tls.LoadX509KeyPair(*customCert, *customKey)
@@ -233,6 +234,7 @@ func main() {
 			log.Fatal("load cert: empty certificate chain")
 		}
 		spkiHash = staticCertSPKIHash(cer.Certificate[0])
+		certHash = staticCertHash(cer.Certificate[0])
 		tlsConfig = &tls.Config{
 			Certificates: []tls.Certificate{cer},
 			NextProtos:   []string{"h3"},
@@ -248,6 +250,7 @@ func main() {
 			return
 		}
 		spkiHash = certManagerSPKIHash(cm)
+		certHash = certManagerCertHash(cm)
 		tlsConfig = cm.TLSConfig()
 	}
 
@@ -255,7 +258,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("device store: %v", err)
 	}
-	pairing := newPairingService(cfgDir, devices, spkiHash)
+	pairing := newPairingService(cfgDir, devices, spkiHash, certHash)
 
 	viewerToken := ""
 	if *legacyTokenAuth {

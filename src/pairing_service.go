@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -43,6 +44,7 @@ type authChallenge struct {
 	deviceID string
 	nonce    []byte
 	spkiHash []byte
+	certHash []byte
 	expires  time.Time
 }
 
@@ -55,6 +57,7 @@ type pairingService struct {
 	dir      string
 	store    *deviceStore
 	spkiHash func() []byte
+	certHash func() []byte
 
 	mu         sync.Mutex
 	sessions   map[string]*pairingSession
@@ -62,11 +65,12 @@ type pairingService struct {
 	tickets    map[string]authTicket
 }
 
-func newPairingService(dir string, store *deviceStore, spkiHash func() []byte) *pairingService {
+func newPairingService(dir string, store *deviceStore, spkiHash, certHash func() []byte) *pairingService {
 	return &pairingService{
 		dir:        dir,
 		store:      store,
 		spkiHash:   spkiHash,
+		certHash:   certHash,
 		sessions:   map[string]*pairingSession{},
 		challenges: map[string]authChallenge{},
 		tickets:    map[string]authTicket{},
@@ -366,11 +370,12 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 	spki := s.spkiHash()
-	if len(spki) != sha256.Size {
+	certHash := s.certHash()
+	if len(spki) != sha256.Size || len(certHash) != sha256.Size {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
 		return
 	}
-	responsePlaintext := append(append([]byte(nil), s.store.pub...), spki...)
+	responsePlaintext := append(append(append([]byte(nil), s.store.pub...), spki...), certHash...)
 	responseSealed, err := sealBox(kSeal, responsePlaintext)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
@@ -402,11 +407,12 @@ type authResponse struct {
 	Ticket string `json:"ticket"`
 }
 
-func authSignMessage(nonce, spkiHash []byte) []byte {
-	msg := make([]byte, 0, len(authDomain)+len(nonce)+len(spkiHash))
+func authSignMessage(nonce, spkiHash, certHash []byte) []byte {
+	msg := make([]byte, 0, len(authDomain)+len(nonce)+len(spkiHash)+len(certHash))
 	msg = append(msg, authDomain...)
 	msg = append(msg, nonce...)
 	msg = append(msg, spkiHash...)
+	msg = append(msg, certHash...)
 	return msg
 }
 
@@ -432,11 +438,12 @@ func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	spki := s.spkiHash()
-	if len(spki) != sha256.Size {
+	certHash := s.certHash()
+	if len(spki) != sha256.Size || len(certHash) != sha256.Size {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
 		return
 	}
-	sig := ed25519.Sign(s.store.priv, authSignMessage(nonce, spki))
+	sig := ed25519.Sign(s.store.priv, authSignMessage(nonce, spki, certHash))
 	key := b64.EncodeToString(nonce)
 	s.mu.Lock()
 	s.cleanupLocked(time.Now())
@@ -445,7 +452,7 @@ func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Requ
 			delete(s.challenges, key)
 		}
 	}
-	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, spkiHash: append([]byte(nil), spki...), expires: time.Now().Add(authChallengeLifetime)}
+	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, spkiHash: append([]byte(nil), spki...), certHash: append([]byte(nil), certHash...), expires: time.Now().Add(authChallengeLifetime)}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, authChallengeResponse{Nonce: key, AgentSig: b64.EncodeToString(sig)})
 }
@@ -492,7 +499,11 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 		delete(s.challenges, chKey)
 	}
 	s.mu.Unlock()
-	if !found || len(ch.spkiHash) != sha256.Size || !ed25519.Verify(clientPub, authSignMessage(ch.nonce, ch.spkiHash), sig) {
+	currentSPKI := s.spkiHash()
+	currentCert := s.certHash()
+	if !found || len(ch.spkiHash) != sha256.Size || len(ch.certHash) != sha256.Size ||
+		!bytes.Equal(ch.spkiHash, currentSPKI) || !bytes.Equal(ch.certHash, currentCert) ||
+		!ed25519.Verify(clientPub, authSignMessage(ch.nonce, ch.spkiHash, ch.certHash), sig) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
 		return
 	}
@@ -546,6 +557,20 @@ func spkiHashFromCertDER(der []byte) ([]byte, error) {
 	}
 	h := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	return h[:], nil
+}
+
+func certManagerCertHash(cm *certManager) func() []byte {
+	return func() []byte {
+		fp := cm.ActiveFingerprint()
+		return append([]byte(nil), fp...)
+	}
+}
+
+func staticCertHash(der []byte) func() []byte {
+	return func() []byte {
+		h := sha256.Sum256(der)
+		return h[:]
+	}
 }
 
 func certManagerSPKIHash(cm *certManager) func() []byte {

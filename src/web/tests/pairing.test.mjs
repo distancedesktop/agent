@@ -20,4 +20,12 @@ test('browser pairing cryptography matches the committed Go interop vector', () 
   assert.equal(p.b64encode(keys.kSeal), 'uKz_4ZCxQysmWS8ncM1IhS7zbYTtqpbkcsITi2ADNTY')
   assert.equal(p.b64encode(p.confirmMAC(keys.kConfirm, 'A', transcript)), 'wUwyOb4RfakVOr_ciuHKDqlya1wv5pQpNE1UEx4qN78')
   assert.equal(p.b64encode(p.confirmMAC(keys.kConfirm, 'B', transcript)), 'GSbcT0zQxIwXAVXdQkLuOXPYQeYtKWY7sxA1fy5BJrs')
+
+  const spki = Buffer.from('c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf', 'hex')
+  const certHash = Buffer.from('d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef', 'hex')
+  const authNonce = Buffer.from('e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff', 'hex')
+  assert.equal(
+    Buffer.from(p.authMessage(authNonce, spki, certHash)).toString('hex'),
+    '64697374616e63652d617574682d7631e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef'
+  )
 })

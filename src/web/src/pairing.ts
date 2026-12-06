@@ -246,31 +246,30 @@ export async function pairWithAgent(apiBase: string, code: string, clientName: s
   const wantConfirm = confirmMAC(kConfirm, 'B', transcript)
   if (b64encode(gotConfirm) !== b64encode(wantConfirm)) throw new Error('Agent key confirmation failed')
   const agentPlaintext = await open(kSeal, b64decode(finish.sealed))
-  if (agentPlaintext.length !== 64) throw new Error('Agent identity response was malformed')
-  const info = await agentInfo(apiBase)
+  if (agentPlaintext.length !== 96) throw new Error('Agent identity response was malformed')
   const record: PairingRecord = {
     deviceId: identity.deviceId,
     clientName,
     agentPubkey: b64encode(agentPlaintext.slice(0, 32)),
-    spkiHashHex: bytesToHex(agentPlaintext.slice(32)),
-    fingerprint: info.fingerprint,
+    spkiHashHex: bytesToHex(agentPlaintext.slice(32, 64)),
+    fingerprint: bytesToHex(agentPlaintext.slice(64, 96)),
     pairedAt: Date.now()
   }
   await idbPut(recordKey(apiBase), record)
   return record
 }
 
-function authMessage(nonce: Uint8Array, spkiHash: Uint8Array): Uint8Array {
-  return concatBytes(enc.encode('distance-auth-v1'), nonce, spkiHash)
+function authMessage(nonce: Uint8Array, spkiHash: Uint8Array, certHash: Uint8Array): Uint8Array {
+  return concatBytes(enc.encode('distance-auth-v1'), nonce, spkiHash, certHash)
 }
 
 async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fingerprint: string; wtPort: number; record: PairingRecord }> {
   const [identity, record, info] = await Promise.all([loadIdentity(), loadPairingRecord(apiBase), agentInfo(apiBase)])
   if (!record) throw new Error('Pair this browser first')
-  if (!/^[0-9a-fA-F]{64}$/.test(info.spki_hash || '')) throw new Error('Agent did not provide an SPKI hash')
   if (!Number.isInteger(info.wt_port) || info.wt_port! <= 0 || info.wt_port! > 65535) throw new Error('Agent did not provide a WebTransport port')
   const wtPort = info.wt_port!
-  const spki = hexToBytes(info.spki_hash)
+  const spki = hexToBytes(record.spkiHashHex)
+  const certHash = hexToBytes(record.fingerprint)
   const challenge = await postJSON<{ nonce: string; agent_sig: string }>(apiBase, '/auth/v1/challenge', {
     device_id: record.deviceId
   })
@@ -281,31 +280,21 @@ async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fing
     { name: 'Ed25519' } as any,
     verifyKey,
     b64decode(challenge.agent_sig) as BufferSource,
-    authMessage(nonce, spki) as BufferSource
+    authMessage(nonce, spki, certHash) as BufferSource
   )
   if (!valid) throw new Error('Agent identity verification failed')
   const sig = new Uint8Array(
-    await crypto.subtle.sign({ name: 'Ed25519' } as any, identity.keyPair.privateKey, authMessage(nonce, spki) as BufferSource)
+    await crypto.subtle.sign({ name: 'Ed25519' } as any, identity.keyPair.privateKey, authMessage(nonce, spki, certHash) as BufferSource)
   )
   const out = await postJSON<{ ticket: string }>(apiBase, '/auth/v1/response', {
     device_id: record.deviceId,
     sig: b64encode(sig)
   })
-  const updated: PairingRecord = { ...record, spkiHashHex: info.spki_hash.toLowerCase(), fingerprint: info.fingerprint }
-  await idbPut(recordKey(apiBase), updated)
-  return { ticket: out.ticket, fingerprint: info.fingerprint, wtPort, record: updated }
+  return { ticket: out.ticket, fingerprint: record.fingerprint, wtPort, record }
 }
 
 export async function authenticate(apiBase: string): Promise<{ ticket: string; fingerprint: string; wtPort: number; record: PairingRecord }> {
-  try {
-    return await authenticateOnce(apiBase)
-  } catch (e) {
-    // /api/info can go stale in the small window where the agent rotates its
-    // certificate before issuing the challenge. Refresh discovery and retry
-    // that one race; a wrong agent key still fails closed on the second try.
-    if ((e as Error).message !== 'Agent identity verification failed') throw e
-    return authenticateOnce(apiBase)
-  }
+  return authenticateOnce(apiBase)
 }
 
-export const __pairingTest = { spakeStart, spakeFinish, pairingTranscript, keys, confirmMAC, b64encode, b64decode }
+export const __pairingTest = { spakeStart, spakeFinish, pairingTranscript, keys, confirmMAC, authMessage, b64encode, b64decode }
