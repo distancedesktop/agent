@@ -335,7 +335,7 @@ func main() {
 
 	if cm != nil {
 		go certRotationLoop(cm)
-		go startWebUI(*webAddr, cm, pairing)
+		go startWebUI(*webAddr, cm, pairing, udpAddr.Port)
 	}
 
 	sig := make(chan os.Signal, 1)

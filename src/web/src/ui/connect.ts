@@ -107,7 +107,7 @@ export class ConnectScreen {
       const u = new URL(apiBase)
       const payload: ConnectPayload = {
         host: u.hostname,
-        port: 52020,
+        port: auth.wtPort,
         fingerprint: auth.fingerprint,
         ticket: auth.ticket,
         label: auth.record.clientName

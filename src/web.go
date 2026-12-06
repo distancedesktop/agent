@@ -22,7 +22,7 @@ var webDistFS embed.FS
 //
 // HTTPS (not plaintext HTTP) is required so the page is a secure context and
 // can open a WebTransport connection with a pinned self-signed certificate.
-func startWebUI(addr string, cm *certManager, pairing *pairingService) {
+func startWebUI(addr string, cm *certManager, pairing *pairingService, wtPort int) {
 	sub, err := fs.Sub(webDistFS, "web/dist")
 	if err != nil {
 		log.Fatalf("web ui: embed sub: %v", err)
@@ -39,6 +39,7 @@ func startWebUI(addr string, cm *certManager, pairing *pairingService) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"fingerprint": cm.FingerprintHex(),
 			"spki_hash":   fmt.Sprintf("%x", certManagerSPKIHash(cm)()),
+			"wt_port":     wtPort,
 			"ips":         ips,
 		})
 	})

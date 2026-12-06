@@ -34,6 +34,7 @@ export interface PairingRecord {
 export interface AgentInfo {
   fingerprint: string
   spki_hash: string
+  wt_port?: number
   ips?: string[]
 }
 
@@ -263,10 +264,12 @@ function authMessage(nonce: Uint8Array, spkiHash: Uint8Array): Uint8Array {
   return concatBytes(enc.encode('distance-auth-v1'), nonce, spkiHash)
 }
 
-export async function authenticate(apiBase: string): Promise<{ ticket: string; fingerprint: string; record: PairingRecord }> {
+async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fingerprint: string; wtPort: number; record: PairingRecord }> {
   const [identity, record, info] = await Promise.all([loadIdentity(), loadPairingRecord(apiBase), agentInfo(apiBase)])
   if (!record) throw new Error('Pair this browser first')
   if (!/^[0-9a-fA-F]{64}$/.test(info.spki_hash || '')) throw new Error('Agent did not provide an SPKI hash')
+  if (!Number.isInteger(info.wt_port) || info.wt_port! <= 0 || info.wt_port! > 65535) throw new Error('Agent did not provide a WebTransport port')
+  const wtPort = info.wt_port!
   const spki = hexToBytes(info.spki_hash)
   const challenge = await postJSON<{ nonce: string; agent_sig: string }>(apiBase, '/auth/v1/challenge', {
     device_id: record.deviceId
@@ -290,7 +293,19 @@ export async function authenticate(apiBase: string): Promise<{ ticket: string; f
   })
   const updated: PairingRecord = { ...record, spkiHashHex: info.spki_hash.toLowerCase(), fingerprint: info.fingerprint }
   await idbPut(recordKey(apiBase), updated)
-  return { ticket: out.ticket, fingerprint: info.fingerprint, record: updated }
+  return { ticket: out.ticket, fingerprint: info.fingerprint, wtPort, record: updated }
+}
+
+export async function authenticate(apiBase: string): Promise<{ ticket: string; fingerprint: string; wtPort: number; record: PairingRecord }> {
+  try {
+    return await authenticateOnce(apiBase)
+  } catch (e) {
+    // /api/info can go stale in the small window where the agent rotates its
+    // certificate before issuing the challenge. Refresh discovery and retry
+    // that one race; a wrong agent key still fails closed on the second try.
+    if ((e as Error).message !== 'Agent identity verification failed') throw e
+    return authenticateOnce(apiBase)
+  }
 }
 
 export const __pairingTest = { spakeStart, spakeFinish, pairingTranscript, keys, confirmMAC, b64encode, b64decode }
