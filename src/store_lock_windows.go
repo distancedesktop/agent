@@ -9,6 +9,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func fileOwnerSID(path string) (string, error) {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "", err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return "", err
+	}
+	return owner.String(), nil
+}
+
 func lockDeviceStore(path string) (*deviceStoreLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -20,7 +32,14 @@ func lockDeviceStore(path string) (*deviceStoreLock, error) {
 	// The lock file itself must not be openable by other local users. Otherwise
 	// anyone who inherits access from a permissive config directory can hold its
 	// byte-range lock and stall every device-store read or write.
-	if err := restrictTokenFile(f.Name()); err != nil {
+	extraSIDs := []string{}
+	if owner, err := fileOwnerSID(path); err == nil {
+		extraSIDs = append(extraSIDs, owner)
+	}
+	if owner, err := fileOwnerSID(f.Name()); err == nil {
+		extraSIDs = append(extraSIDs, owner)
+	}
+	if err := restrictTokenFileWithSIDs(f.Name(), extraSIDs); err != nil {
 		f.Close()
 		return nil, err
 	}
