@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -246,5 +247,203 @@ func TestDeviceStoreIsPrivateAndRoundTrips(t *testing.T) {
 	}
 	if filepath.Base(deviceStorePath(dir)) != "devices.json" {
 		t.Fatal("unexpected store path")
+	}
+}
+
+func TestDeviceStoreObservesExternalRevocation(t *testing.T) {
+	dir := t.TempDir()
+	running, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := running.addDevice(pub, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := cli.removeDevice(d.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !removed {
+		t.Fatal("CLI did not revoke device")
+	}
+	if _, _, ok := running.lookupDevice(d.DeviceID); ok {
+		t.Fatal("running store kept externally revoked device")
+	}
+	running.touchDevice(d.DeviceID)
+	if _, _, ok := cli.lookupDevice(d.DeviceID); ok {
+		t.Fatal("stale running store resurrected revoked device")
+	}
+}
+
+func TestReplacedPairingWindowInvalidatesOldSessions(t *testing.T) {
+	svc, dir := newTestPairingService(t)
+	srv := startPairingHTTPServer(t, svc)
+	oldCode, _, err := createPairingWindow(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = priv
+	a, msgA, err := newSPAKE2(oldCode, spakeSideClient, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "stale window client"
+	var start pairStartResponse
+	rsp, raw := postJSON(t, srv.Client(), srv.URL+"/pair/v1/start", pairStartRequest{
+		PakeMsgA:   b64.EncodeToString(msgA),
+		ClientName: name,
+	}, &start)
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("pair start status %d: %s", rsp.StatusCode, raw)
+	}
+	if _, _, err := createPairingWindow(dir); err != nil {
+		t.Fatal(err)
+	}
+	msgB, err := b64.DecodeString(start.PakeMsgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := a.finish(msgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kConfirm, err := hkdfKey(shared, "confirm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kSeal, err := hkdfKey(shared, "seal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transcript := pairingTranscript(msgA, name, start.SessionID, msgB)
+	sealed, err := sealBox(kSeal, append(append([]byte(nil), pub...), []byte(name)...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/pair/v1/finish", pairFinishRequest{
+		SessionID: start.SessionID,
+		ConfirmA:  b64.EncodeToString(confirmationMAC(kConfirm, "A", transcript)),
+		Sealed:    b64.EncodeToString(sealed),
+	}, nil)
+	if rsp.StatusCode == http.StatusOK {
+		t.Fatalf("old pairing-window session succeeded after replacement: %s", raw)
+	}
+}
+
+func TestPairingStartsAreBounded(t *testing.T) {
+	svc, dir := newTestPairingService(t)
+	srv := startPairingHTTPServer(t, svc)
+	code, _, err := createPairingWindow(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, msgA, err := newSPAKE2(code, spakeSideClient, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxPairingSessions; i++ {
+		var start pairStartResponse
+		rsp, raw := postJSON(t, srv.Client(), srv.URL+"/pair/v1/start", pairStartRequest{
+			PakeMsgA:   b64.EncodeToString(msgA),
+			ClientName: "bound test",
+		}, &start)
+		if rsp.StatusCode != http.StatusOK {
+			t.Fatalf("start %d status %d: %s", i+1, rsp.StatusCode, raw)
+		}
+	}
+	rsp, _ := postJSON(t, srv.Client(), srv.URL+"/pair/v1/start", pairStartRequest{
+		PakeMsgA:   b64.EncodeToString(msgA),
+		ClientName: "bound test",
+	}, nil)
+	if rsp.StatusCode == http.StatusOK {
+		t.Fatal("unauthenticated pairing starts grew past the bound")
+	}
+	svc.mu.Lock()
+	got := len(svc.sessions)
+	svc.mu.Unlock()
+	if got != maxPairingSessions {
+		t.Fatalf("retained sessions = %d, want bound %d", got, maxPairingSessions)
+	}
+}
+
+func TestDeviceNameTerminalControlsAreSanitized(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.addDevice(pub, "good\n\x1b[2J\u202ebad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(d.Name, "\n\r\x1b") {
+		t.Fatalf("stored device name retains terminal controls: %q", d.Name)
+	}
+	devices, err := store.listDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 || strings.ContainsAny(devices[0].Name, "\n\r\x1b") {
+		t.Fatalf("listed device name retains terminal controls: %+v", devices)
+	}
+}
+
+func TestAuthResponseUsesChallengeSPKIAfterRotation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSPKI := bytes.Repeat([]byte{1}, sha256.Size)
+	newSPKI := bytes.Repeat([]byte{2}, sha256.Size)
+	current := oldSPKI
+	svc := newPairingService(dir, store, func() []byte { return current })
+	srv := startPairingHTTPServer(t, svc)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.addDevice(pub, "rotation client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ch authChallengeResponse
+	rsp, raw := postJSON(t, srv.Client(), srv.URL+"/auth/v1/challenge", authChallengeRequest{DeviceID: d.DeviceID}, &ch)
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("challenge status %d: %s", rsp.StatusCode, raw)
+	}
+	current = newSPKI
+	nonce, err := b64.DecodeString(ch.Nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(priv, authSignMessage(nonce, oldSPKI))
+	var out authResponse
+	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
+		DeviceID: d.DeviceID,
+		Sig:      b64.EncodeToString(sig),
+	}, &out)
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("response after rotation status %d: %s", rsp.StatusCode, raw)
+	}
+	if out.Ticket == "" {
+		t.Fatal("empty ticket after rotation")
 	}
 }

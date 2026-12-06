@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ const (
 )
 
 type pairingWindowFile struct {
+	ID        string `json:"id"`
 	Code      string `json:"code"`
 	ExpiresAt int64  `json:"expires_at"`
 	Attempts  int    `json:"attempts"`
@@ -35,8 +37,12 @@ func createPairingWindow(dir string) (string, time.Time, error) {
 		return "", time.Time{}, err
 	}
 	code := fmt.Sprintf("%06d", n.Int64())
+	idBytes := make([]byte, 16)
+	if _, err := rand.Read(idBytes); err != nil {
+		return "", time.Time{}, err
+	}
 	expires := time.Now().Add(pairingWindowLifetime)
-	w := pairingWindowFile{Code: code, ExpiresAt: expires.Unix()}
+	w := pairingWindowFile{ID: hex.EncodeToString(idBytes), Code: code, ExpiresAt: expires.Unix()}
 	data, err := json.MarshalIndent(w, "", "  ")
 	if err != nil {
 		return "", time.Time{}, err
@@ -62,7 +68,7 @@ func loadPairingWindow(dir string) (*pairingWindowFile, error) {
 		_ = os.Remove(path)
 		return nil, errors.New("pairing window is closed")
 	}
-	if len(w.Code) != 6 {
+	if len(w.Code) != 6 || len(w.ID) != 32 {
 		return nil, errors.New("invalid pairing window")
 	}
 	for _, r := range w.Code {

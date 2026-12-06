@@ -243,8 +243,25 @@ func TestPairingAuthAndRevocationEndToEnd(t *testing.T) {
 	}
 	sess.CloseWithError(0, "")
 
-	if !store.removeDevice(device.id) {
+	// A ticket issued before revocation is not a way around it.
+	ticket, status = authenticateTestDevice(t, client, webBase, device)
+	if status != http.StatusOK {
+		t.Fatalf("pre-revocation reauth status %d", status)
+	}
+	removed, err := store.removeDevice(device.id)
+	if err != nil {
+		t.Fatalf("revoke device: %v", err)
+	}
+	if !removed {
 		t.Fatal("device was not present for revocation")
+	}
+	rsp, sess, err = dial(t, ctx, wtBase+"?ticket="+url.QueryEscape(ticket), nil)
+	if err == nil {
+		sess.CloseWithError(0, "")
+		t.Fatal("revoked device's unused ticket opened a WT session")
+	}
+	if rsp == nil || rsp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked device ticket: want 401, got rsp=%v err=%v", rsp, err)
 	}
 	_, status = authenticateTestDevice(t, client, webBase, device)
 	if status != http.StatusUnauthorized {

@@ -55,7 +55,11 @@ func runDeviceCommand(args []string) bool {
 		fmt.Printf("Expires at %s; at most %d wrong attempts are accepted.\n", expires.Format(time.RFC3339), pairingMaxAttempts)
 		fmt.Println("Enter this code on the client. The window closes after one successful pairing.")
 	case "devices":
-		devices := store.listDevices()
+		devices, err := store.listDevices()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "devices: %v\n", err)
+			os.Exit(1)
+		}
 		sort.Slice(devices, func(i, j int) bool { return devices[i].DeviceID < devices[j].DeviceID })
 		if len(devices) == 0 {
 			fmt.Println("No paired devices.")
@@ -70,7 +74,12 @@ func runDeviceCommand(args []string) bool {
 			os.Exit(2)
 		}
 		id := fs.Arg(0)
-		if !store.removeDevice(id) {
+		removed, err := store.removeDevice(id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "unpair: %v\n", err)
+			os.Exit(1)
+		}
+		if !removed {
 			fmt.Fprintf(os.Stderr, "no paired device %q\n", id)
 			os.Exit(1)
 		}

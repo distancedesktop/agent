@@ -23,6 +23,7 @@ import (
 
 const (
 	pairingSessionLifetime = 5 * time.Minute
+	maxPairingSessions     = 32
 	authChallengeLifetime  = 60 * time.Second
 	authTicketLifetime     = 60 * time.Second
 	authDomain             = "distance-auth-v1"
@@ -30,6 +31,7 @@ const (
 
 type pairingSession struct {
 	id         string
+	windowID   string
 	clientName string
 	pakeA      []byte
 	pakeB      []byte
@@ -40,6 +42,7 @@ type pairingSession struct {
 type authChallenge struct {
 	deviceID string
 	nonce    []byte
+	spkiHash []byte
 	expires  time.Time
 }
 
@@ -237,6 +240,14 @@ func (s *pairingService) handlePairStart(w http.ResponseWriter, r *http.Request)
 		s.pairError(w)
 		return
 	}
+	s.mu.Lock()
+	s.cleanupLocked(time.Now())
+	if len(s.sessions) >= maxPairingSessions {
+		s.mu.Unlock()
+		s.pairError(w)
+		return
+	}
+	s.mu.Unlock()
 	agent, pakeB, err := newSPAKE2(window.Code, spakeSideAgent, rand.Reader)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
@@ -249,6 +260,7 @@ func (s *pairingService) handlePairStart(w http.ResponseWriter, r *http.Request)
 	}
 	sess := &pairingSession{
 		id:         sessionID,
+		windowID:   window.ID,
 		clientName: req.ClientName,
 		pakeA:      pakeA,
 		pakeB:      pakeB,
@@ -257,6 +269,11 @@ func (s *pairingService) handlePairStart(w http.ResponseWriter, r *http.Request)
 	}
 	s.mu.Lock()
 	s.cleanupLocked(time.Now())
+	if len(s.sessions) >= maxPairingSessions {
+		s.mu.Unlock()
+		s.pairError(w)
+		return
+	}
 	s.sessions[sessionID] = sess
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, pairStartResponse{PakeMsgB: b64.EncodeToString(pakeB), SessionID: sessionID})
@@ -276,7 +293,8 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 	// any failure was recorded, defeating the five-attempt limit.
 	pairingWindowMu.Lock()
 	defer pairingWindowMu.Unlock()
-	if _, err := loadPairingWindow(s.dir); err != nil {
+	window, err := loadPairingWindow(s.dir)
+	if err != nil {
 		s.pairError(w)
 		return
 	}
@@ -287,7 +305,7 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 		delete(s.sessions, req.SessionID)
 	}
 	s.mu.Unlock()
-	if !ok {
+	if !ok || sess.windowID != window.ID {
 		s.pairError(w)
 		return
 	}
@@ -415,7 +433,7 @@ func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Requ
 			delete(s.challenges, key)
 		}
 	}
-	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, expires: time.Now().Add(authChallengeLifetime)}
+	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, spkiHash: append([]byte(nil), spki...), expires: time.Now().Add(authChallengeLifetime)}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, authChallengeResponse{Nonce: key, AgentSig: b64.EncodeToString(sig)})
 }
@@ -458,8 +476,7 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 		delete(s.challenges, chKey)
 	}
 	s.mu.Unlock()
-	spki := s.spkiHash()
-	if !found || len(spki) != sha256.Size || !ed25519.Verify(clientPub, authSignMessage(ch.nonce, spki), sig) {
+	if !found || len(ch.spkiHash) != sha256.Size || !ed25519.Verify(clientPub, authSignMessage(ch.nonce, ch.spkiHash), sig) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
 		return
 	}
@@ -476,6 +493,8 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 }
 
 // consumeTicket atomically validates and consumes a single-use ticket.
+// The device must still be paired when the ticket is presented; revocation
+// invalidates even unexpired tickets that have not been used yet.
 func (s *pairingService) consumeTicket(ticket string) bool {
 	if ticket == "" {
 		return false
@@ -485,6 +504,10 @@ func (s *pairingService) consumeTicket(ticket string) bool {
 	s.cleanupLocked(time.Now())
 	t, ok := s.tickets[ticket]
 	if !ok || time.Now().After(t.expires) {
+		return false
+	}
+	if _, _, ok := s.store.lookupDevice(t.deviceID); !ok {
+		delete(s.tickets, ticket)
 		return false
 	}
 	delete(s.tickets, ticket)
