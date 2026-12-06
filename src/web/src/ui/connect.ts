@@ -1,40 +1,21 @@
 import type { Display, ConnectPayload } from '../types'
 import { el, toast } from '../util'
-
-const RECENT_KEY = 'distance.recentHosts'
-
-export interface RecentHost {
-  host: string
-  port: number
-  fingerprint: string
-  token?: string
-  label?: string
-  last: number
-}
+import { authenticate, deletePairing, loadPairingRecord, pairWithAgent } from '../pairing'
 
 export interface ConnectDeps {
   /** Connect + fetch the display list. Resolves with displays or rejects. */
   connectAndList: (payload: ConnectPayload) => Promise<Display[]>
   /** Begin streaming a chosen display. */
   startStream: (displayId: number) => void
-  /** Called once a connection succeeds, to persist the host. */
+  /** Called once a connection succeeds. */
   onConnected?: (payload: ConnectPayload) => void
 }
 
-/**
- * The landing screen: paste/scan the agent fingerprint, pick a recent host,
- * then choose a display to stream. Pure DOM (no framework).
- */
+/** Pairing-first landing screen for the viewer embedded in the agent. */
 export class ConnectScreen {
   private root: HTMLElement
   private deps: ConnectDeps
-  private fpInput!: HTMLTextAreaElement
-  private hostInput!: HTMLInputElement
-  private portInput!: HTMLInputElement
-  private tokenInput!: HTMLInputElement
-  private labelInput!: HTMLInputElement
   private connectBtn!: HTMLButtonElement
-  private qrStream: MediaStream | null = null
 
   constructor(root: HTMLElement, deps: ConnectDeps) {
     this.root = root
@@ -42,159 +23,109 @@ export class ConnectScreen {
   }
 
   render(): void {
+    void this.renderAsync()
+  }
+
+  private async renderAsync(): Promise<void> {
     this.root.innerHTML = ''
     const card = el('div', { class: 'connect-card' })
-
     card.append(
       el('div', { class: 'brand' }, [
         el('span', { class: 'dot' }),
         el('h1', { text: 'Distance Desktop' })
       ]),
-      el('div', { class: 'subtitle', text: 'Connect to a self-hosted agent over WebTransport.' })
+      el('div', { class: 'subtitle', text: 'Pair once, then reconnect without certificates or viewer tokens.' })
     )
 
-    // Auto-fill from the serving agent when possible.
-    const suggested = this.suggestFromPage()
-
-    const fpField = el('div', { class: 'field' }, [el('label', { text: 'Agent fingerprint (SHA-256)' })])
-    this.fpInput = el('textarea', {
-      placeholder: 'paste the fingerprint shown by the agent (64 hex chars)',
-      spellcheck: 'false'
-    }) as HTMLTextAreaElement
-    fpField.append(this.fpInput)
-
-    const row = el('div', { class: 'row' })
-    const hostField = el('div', { class: 'field' }, [el('label', { text: 'Host' })])
-    this.hostInput = el('input', {
+    const apiField = el('div', { class: 'field' }, [el('label', { text: 'Agent web address' })])
+    const apiInput = el('input', {
       type: 'text',
-      placeholder: '10.10.1.5',
-      value: suggested.host
+      value: location.origin,
+      spellcheck: 'false',
+      placeholder: 'https://10.10.1.5:52022'
     }) as HTMLInputElement
-    hostField.append(this.hostInput)
-
-    const portField = el('div', { class: 'field' }, [el('label', { text: 'WT port' })])
-    this.portInput = el('input', { type: 'number', value: String(suggested.port) }) as HTMLInputElement
-    portField.append(this.portInput)
-    row.append(hostField, portField)
-
-    const tokenField = el('div', { class: 'field' }, [el('label', { text: 'Viewer token' })])
-    this.tokenInput = el('input', {
-      type: 'password',
-      placeholder: 'run the agent with --print-token to show it',
-      autocomplete: 'off',
-      spellcheck: 'false'
-    }) as HTMLInputElement
-    tokenField.append(this.tokenInput)
-
-    const labelField = el('div', { class: 'field' }, [el('label', { text: 'Label (optional)' })])
-    this.labelInput = el('input', { type: 'text', placeholder: 'living room pc' }) as HTMLInputElement
-    labelField.append(this.labelInput)
+    apiField.append(apiInput)
+    card.append(apiField)
 
     const actions = el('div', { class: 'actions' })
     this.connectBtn = el('button', { class: 'btn primary', text: 'Connect' }) as HTMLButtonElement
-    this.connectBtn.addEventListener('click', () => this.doConnect())
-    const qrBtn = el('button', { class: 'btn ghost', text: 'Scan QR' }) as HTMLButtonElement
-    qrBtn.addEventListener('click', () => this.openQr())
-    actions.append(this.connectBtn, qrBtn)
 
-    const pasteJson = el('div', { class: 'field' }, [
-      el('label', { text: '…or paste a connection JSON' })
-    ])
-    const pasteArea = el('textarea', {
-      placeholder: '{"host":"10.10.1.5","port":52020,"fingerprint":"abcd…","token":"…","label":"pc"}',
-      spellcheck: 'false'
-    }) as HTMLTextAreaElement
-    pasteArea.addEventListener('change', () => this.applyJson(pasteArea.value))
-    pasteJson.append(pasteArea)
-
-    card.append(fpField, row, tokenField, labelField, actions, pasteJson)
-
-    // Recent hosts
-    const recent = this.loadRecent()
-    if (recent.length) {
-      const rec = el('div', { class: 'recent' }, [el('h2', { text: 'Recent hosts' })])
-      const list = el('div', { class: 'recent-list' })
-      for (const h of recent) {
-        const item = el('div', { class: 'recent-item' })
-        const meta = el('div', { class: 'meta' }, [
-          el('div', { class: 'host', text: h.label ? `${h.label} · ${h.host}:${h.port}` : `${h.host}:${h.port}` }),
-          el('div', { class: 'fp', text: h.fingerprint })
-        ])
-        item.append(meta)
-        const del = el('button', { class: 'del', title: 'forget', text: '×' }) as HTMLButtonElement
-        del.addEventListener('click', (e) => {
-          e.stopPropagation()
-          this.forget(h.fingerprint + h.host)
-          this.render()
-        })
-        item.append(del)
-        item.addEventListener('click', () => {
-          this.fpInput.value = h.fingerprint
-          this.hostInput.value = h.host
-          this.portInput.value = String(h.port)
-          this.tokenInput.value = h.token ?? ''
-          if (h.label) this.labelInput.value = h.label
-        })
-        list.append(item)
-      }
-      rec.append(list)
-      card.append(rec)
+    const apiBase = normalizeAPIBase(apiInput.value)
+    const record = await loadPairingRecord(apiBase)
+    if (record) {
+      card.append(
+        el('div', { class: 'muted', text: `Paired as ${record.clientName} (${record.deviceId.slice(0, 12)}…)` }),
+        el('div', { class: 'muted', text: 'Connect uses your stored device key and a one-time ticket.' })
+      )
+      this.connectBtn.textContent = 'Connect'
+      this.connectBtn.addEventListener('click', () => this.doConnect(apiInput.value, undefined, undefined))
+      const forget = el('button', { class: 'btn ghost', text: 'Forget this browser' }) as HTMLButtonElement
+      forget.addEventListener('click', async () => {
+        await deletePairing(normalizeAPIBase(apiInput.value))
+        this.render()
+      })
+      actions.append(this.connectBtn, forget)
+      card.append(actions)
+      this.root.append(card)
+      return
     }
 
+    const nameField = el('div', { class: 'field' }, [el('label', { text: 'Device name' })])
+    const nameInput = el('input', { type: 'text', value: defaultDeviceName(), spellcheck: 'false' }) as HTMLInputElement
+    nameField.append(nameInput)
+    const codeField = el('div', { class: 'field' }, [el('label', { text: '6-digit pairing code' })])
+    const codeInput = el('input', {
+      type: 'text',
+      inputmode: 'numeric',
+      maxlength: '6',
+      placeholder: 'shown by distance-agent pair',
+      autocomplete: 'one-time-code'
+    }) as HTMLInputElement
+    codeField.append(codeInput)
+    card.append(nameField, codeField)
+    this.connectBtn.textContent = 'Pair and connect'
+    this.connectBtn.addEventListener('click', () => this.doConnect(apiInput.value, codeInput.value.trim(), nameInput.value.trim()))
+    actions.append(this.connectBtn)
+    card.append(actions)
     this.root.append(card)
-    this.fpInput.value = suggested.fingerprint ?? ''
   }
 
-  private suggestFromPage(): { host: string; port: number; fingerprint?: string } {
-    const out = { host: location.hostname || '', port: 52020, fingerprint: undefined as string | undefined }
-    // The page is served by the agent itself; ask it for its fingerprint + IPs.
-    fetch('/api/info')
-      .then((r) => r.json())
-      .then((d) => {
-        if (d?.fingerprint && !this.fpInput.value) {
-          this.fpInput.value = d.fingerprint
-        }
-        if (Array.isArray(d?.ips) && d.ips.length && !this.hostInput.value) {
-          this.hostInput.value = d.ips[0]
-        }
-      })
-      .catch(() => {
-        /* not served by an agent / offline */
-      })
-    return out
-  }
-
-  private async doConnect(): Promise<void> {
-    const fingerprint = this.fpInput.value.trim().replace(/\s+/g, '')
-    const host = this.hostInput.value.trim()
-    const port = parseInt(this.portInput.value.trim(), 10) || 52020
-    const token = this.tokenInput.value.trim()
-    const label = this.labelInput.value.trim() || undefined
-
-    if (!/^[0-9a-fA-F]{64}$/.test(fingerprint)) {
-      toast('Fingerprint must be 64 hex characters', 'err')
+  private async doConnect(apiBaseRaw: string, code?: string, name?: string): Promise<void> {
+    const apiBase = normalizeAPIBase(apiBaseRaw)
+    if (!apiBase) {
+      toast('Enter the agent web address', 'err')
       return
     }
-    if (!host) {
-      toast('Enter the agent host', 'err')
-      return
-    }
-    if (!token) {
-      toast('Enter the agent viewer token', 'err')
-      return
-    }
-
     this.connectBtn.disabled = true
-    this.connectBtn.textContent = 'Connecting…'
+    const oldLabel = this.connectBtn.textContent || 'Connect'
+    this.connectBtn.textContent = code ? 'Pairing…' : 'Authenticating…'
     try {
-      const payload: ConnectPayload = { host, port, fingerprint, token, label }
+      if (code !== undefined) {
+        await pairWithAgent(apiBase, code, name || defaultDeviceName())
+      }
+      const auth = await authenticate(apiBase)
+      const u = new URL(apiBase)
+      const payload: ConnectPayload = {
+        host: u.hostname,
+        port: 52020,
+        fingerprint: auth.fingerprint,
+        ticket: auth.ticket,
+        label: auth.record.clientName
+      }
       const displays = await this.deps.connectAndList(payload)
       this.deps.onConnected?.(payload)
       this.showDisplays(displays, payload)
     } catch (e) {
-      toast(`Connection failed: ${(e as Error).message}`, 'err')
+      const err = e as Error & { status?: number }
+      if (err.status === 401) {
+        await deletePairing(apiBase)
+        toast('This device was unpaired. Pair again.', 'err')
+        this.render()
+        return
+      }
+      toast(`${code ? 'Pairing' : 'Connection'} failed: ${err.message}`, 'err')
       this.connectBtn.disabled = false
-      this.connectBtn.textContent = 'Connect'
+      this.connectBtn.textContent = oldLabel
     }
   }
 
@@ -214,158 +145,21 @@ export class ConnectScreen {
         el('div', { class: 'name', text: `Display ${d.id}` }),
         el('div', { class: 'res', text: `${d.width}×${d.height} @ ${d.refresh_rate || '?'}Hz` })
       ]) as HTMLButtonElement
-      tile.addEventListener('click', () => {
-        this.deps.startStream(d.id)
-      })
+      tile.addEventListener('click', () => this.deps.startStream(d.id))
       grid.append(tile)
     }
     card.append(grid)
     this.root.append(card)
   }
+}
 
-  private applyJson(text: string): boolean {
-    let p: any
-    try {
-      p = JSON.parse(text.trim())
-    } catch {
-      toast('Invalid connection JSON', 'err')
-      return false
-    }
-    if (p === null || Array.isArray(p) || typeof p !== 'object') {
-      toast('Invalid connection JSON: expected object', 'err')
-      return false
-    }
-    if (p.fingerprint && typeof p.fingerprint !== 'string') {
-      toast('Invalid connection JSON: fingerprint must be string', 'err')
-      return false
-    }
-    if (p.host && typeof p.host !== 'string') {
-      toast('Invalid connection JSON: host must be string', 'err')
-      return false
-    }
-    if (p.port !== undefined && typeof p.port !== 'number') {
-      toast('Invalid connection JSON: port must be number', 'err')
-      return false
-    }
-    if (p.token !== undefined && typeof p.token !== 'string') {
-      toast('Invalid connection JSON: token must be string', 'err')
-      return false
-    }
-    if (p.label !== undefined && typeof p.label !== 'string') {
-      toast('Invalid connection JSON: label must be string', 'err')
-      return false
-    }
-    if (p.fingerprint) this.fpInput.value = p.fingerprint
-    if (p.host) this.hostInput.value = p.host
-    if (p.port) this.portInput.value = String(p.port)
-    this.tokenInput.value = p.token ?? ''
-    if (p.label) this.labelInput.value = p.label
-    toast('Filled from JSON', 'ok')
-    return true
-  }
+function normalizeAPIBase(raw: string): string {
+  const trimmed = raw.trim().replace(/\/$/, '')
+  if (!trimmed) return ''
+  return `https://${trimmed.replace(/^https?:\/\//, '')}`
+}
 
-  // ---------- QR scanning ----------
-  private openQr(): void {
-    if (!window.BarcodeDetector) {
-      toast('QR scanning requires Chrome/Edge with BarcodeDetector', 'err')
-      return
-    }
-    const modal = el('div', { class: 'qr-modal' })
-    const box = el('div', { class: 'box' }, [el('h3', { text: 'Scan connection QR' })])
-    const video = el('video', { class: 'qr-video', playsinline: 'true' }) as HTMLVideoElement
-    box.append(video)
-    box.append(el('div', { class: 'muted', text: 'Point your camera at the agent’s QR code.' }))
-    const close = el('button', { class: 'btn ghost', text: 'Cancel' }) as HTMLButtonElement
-    close.addEventListener('click', () => this.stopQr(modal))
-    box.append(el('div', { class: 'actions' }, [close]))
-    modal.append(box)
-    document.body.append(modal)
-
-    navigator.mediaDevices
-      .getUserMedia({ video: { facingMode: 'environment' } })
-      .then(async (stream) => {
-        if (!modal.isConnected) {
-          stream.getTracks().forEach((t) => t.stop())
-          return
-        }
-        this.qrStream = stream
-        video.srcObject = stream
-        await video.play()
-        this.scanLoop(video, modal)
-      })
-      .catch(() => {
-        toast('Camera unavailable', 'err')
-        this.stopQr(modal)
-      })
-  }
-
-  private async scanLoop(video: HTMLVideoElement, modal: HTMLElement): Promise<void> {
-    if (!this.qrStream || !window.BarcodeDetector) return
-    const detector = new BarcodeDetector({ formats: ['qr'] })
-    const tick = async () => {
-      if (!this.qrStream) return
-      try {
-        const codes = await detector.detect(video)
-        for (const c of codes) {
-          if (this.applyJson(c.rawValue)) {
-            this.stopQr(modal)
-            return
-          }
-        }
-      } catch {
-        /* ignore frame errors */
-      }
-      requestAnimationFrame(tick)
-    }
-    tick()
-  }
-
-  private stopQr(modal: HTMLElement): void {
-    this.qrStream?.getTracks().forEach((t) => t.stop())
-    this.qrStream = null
-    modal.remove()
-  }
-
-  // ---------- recent hosts ----------
-  private loadRecent(): RecentHost[] {
-    try {
-      const raw = localStorage.getItem(RECENT_KEY)
-      if (!raw) return []
-      const arr = JSON.parse(raw) as RecentHost[]
-      return arr.sort((a, b) => b.last - a.last).slice(0, 8)
-    } catch {
-      return []
-    }
-  }
-
-  private remember(payload: ConnectPayload): void {
-    try {
-      const arr = this.loadRecent().filter((h) => !(h.host === payload.host && h.port === (payload.port ?? 52020)))
-      arr.unshift({
-        host: payload.host,
-        port: payload.port ?? 52020,
-        fingerprint: payload.fingerprint,
-        token: payload.token,
-        label: payload.label,
-        last: Date.now()
-      })
-      localStorage.setItem(RECENT_KEY, JSON.stringify(arr.slice(0, 8)))
-    } catch {
-      /* storage may be unavailable */
-    }
-  }
-
-  private forget(key: string): void {
-    try {
-      const arr = this.loadRecent().filter((h) => h.fingerprint + h.host !== key)
-      localStorage.setItem(RECENT_KEY, JSON.stringify(arr))
-    } catch {
-      /* ignore */
-    }
-  }
-
-  /** Persist a host (called by main on successful connect). */
-  saveRecent(payload: ConnectPayload): void {
-    this.remember(payload)
-  }
+function defaultDeviceName(): string {
+  const platform = navigator.platform || 'browser'
+  return `${platform} browser`
 }

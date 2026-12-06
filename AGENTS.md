@@ -88,16 +88,27 @@ per wheel notch. Keys use `KeyboardEvent.code`, with modifiers sent separately.
 Touch maps one contact to the active display's absolute pointer and left button;
 phases are `start`, `move`, `end`, `cancel`. Additional contacts are ignored.
 
-### Viewer token
+### Pairing and authentication
 
-Every `/wt` upgrade must carry the agent's viewer token, or it is refused with
-401 before any session exists. Browsers cannot set headers on a WebTransport
-CONNECT, so viewers send it as a query parameter (`/wt?token=<token>`);
-non-browser clients may send `Authorization: Bearer <token>` instead. The token
-is generated on first run into `<config dir>/viewer-token` (mode 0600; on Windows an ACL for the
-current user, SYSTEM and Administrators only; override with `--token-file`) and shown with `--print-token`. Rotate it by replacing the
-file and restarting. A token file other users can read is refused at startup. Origin checks and cert pinning do not authenticate viewers;
-this token does.
+Every `/wt` upgrade must carry a short-lived, single-use authentication ticket
+(`/wt?ticket=<ticket>` or `Authorization: Bearer <ticket>`), or it is refused
+with 401 before any session exists. Tickets are issued by the pairing identity
+protocol, which replaces the shared viewer token:
+
+- `distance-agent pair` creates a random 6-digit code, prints it and opens a
+  5-minute pairing window with at most 5 wrong attempts. The window is shared
+  through `<config dir>/pairing-window.json` (mode 0600), so the command works
+  with an already-running agent using the same config dir.
+- `POST /pair/v1/start` and `/pair/v1/finish` run SPAKE2 over edwards25519 and
+  exchange Ed25519 device identity keys in AES-256-GCM sealed boxes.
+- `POST /auth/v1/challenge` and `/auth/v1/response` authenticate a stored
+  device key and return a 60-second single-use ticket.
+- `distance-agent devices` lists paired devices; `distance-agent unpair
+  <device_id>` revokes one. Identity and device state live in `<config
+  dir>/devices.json` (mode 0600).
+- The endpoints are served on the TCP web UI (`:52022`) and the HTTP/3
+  WebTransport listener. The browser viewer uses the TCP endpoints.
+- The legacy shared token is accepted only with `--legacy-token`.
 
 ### Origin checks
 
@@ -116,9 +127,9 @@ passed with `--allow-origin`.
 - No CA chain, no `security add-trusted-cert` needed
 
 ### Client connection (browser JavaScript)
-`token` is the viewer token (`distance-agent --print-token`).
+`ticket` is the one-time ticket returned by `/auth/v1/response`.
 ```js
-const transport = new WebTransport(`https://${ip}:52020/wt?token=${encodeURIComponent(token)}`, {
+const transport = new WebTransport(`https://${ip}:52020/wt?ticket=${encodeURIComponent(ticket)}`, {
   serverCertificateHashes: [{
     algorithm: "sha-256",
     value: new Uint8Array(fingerprintBytes)
@@ -132,10 +143,7 @@ const stream = await transport.createBidirectionalStream();
 
 ### Web UI
 
-Embedded HTML at `http://<server>:52022/` showing:
-- SHA-256 fingerprint in hex
-- Server LAN IPs
-- QR code for mobile scanning
+Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digit code, authenticating with its stored device key and choosing a display. `/api/info` exposes the current certificate fingerprint, SPKI hash and LAN IPs.
 
 ### Flags
 
@@ -152,8 +160,10 @@ Embedded HTML at `http://<server>:52022/` showing:
 | `--vnc "addr=host:5901"` | VNC server address |
 | `--rdp "addr=host:3389"` | RDP server address |
 | `--allow-origin <origin>` | Additional allowed browser `Origin` for WT upgrades (repeatable; `*` allows any). Needed when the viewer is hosted somewhere other than the agent's own `:52022`, e.g. behind a reverse proxy. |
-| `--token-file <path>` | Viewer token file; generated on first run (default `<config dir>/viewer-token`) |
-| `--print-token` | Print the viewer token and exit |
+| `--token-file <path>` | Legacy viewer token file; generated on first run (default `<config dir>/viewer-token`) |
+| `--print-token` | Print the legacy viewer token and exit |
+| `--legacy-token` | Also accept the legacy shared viewer token for `/wt` (disabled by default) |
+| `--config-dir <path>` | Agent config directory containing identity, devices, pairing window and certs |
 | `--dry-run` | List displays via the selected backend and exit |
 
 ### Architecture

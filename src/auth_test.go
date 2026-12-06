@@ -89,7 +89,7 @@ func startTestAgent(t *testing.T) string {
 	}
 	up := &webtransport.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/wt", wtHandler(up, cm, testToken))
+	mux.HandleFunc("/wt", wtHandler(up, cm, nil, testToken))
 	srv := &webtransport.Server{H3: &http3.Server{
 		TLSConfig:  cm.TLSConfig(),
 		QUICConfig: &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},

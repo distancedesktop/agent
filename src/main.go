@@ -95,15 +95,28 @@ func configureBackends(o backendOpts) {
 	}
 }
 
-// wtHandler upgrades /wt requests that carry the viewer token. The check runs
-// before Upgrade so an unauthenticated viewer gets a plain 401 and never sees a
-// session, the display list or video.
-func wtHandler(up *webtransport.Upgrader, cm *certManager, token string) http.HandlerFunc {
+func requestTicket(r *http.Request) string {
+	if t := r.URL.Query().Get("ticket"); t != "" {
+		return t
+	}
+	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+// wtHandler upgrades /wt requests carrying a single-use authentication
+// ticket. Legacy shared-token acceptance is explicit and disabled by default.
+func wtHandler(up *webtransport.Upgrader, cm *certManager, auth *pairingService, legacyToken string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		remote := r.RemoteAddr
 		log.Printf("WT upgrade request from %s", remote)
-		if !authorized(r, token) {
-			log.Printf("WT upgrade rejected from %s: missing or invalid viewer token", remote)
+		allowed := auth != nil && auth.consumeTicket(requestTicket(r))
+		if !allowed && legacyToken != "" {
+			allowed = authorized(r, legacyToken)
+		}
+		if !allowed {
+			log.Printf("WT upgrade rejected from %s: missing or invalid authentication ticket", remote)
 			w.Header().Set("WWW-Authenticate", `Bearer realm="distance"`)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -142,6 +155,10 @@ func selectBackend(name string) backend.Backend {
 }
 
 func main() {
+	if runDeviceCommand(os.Args[1:]) {
+		return
+	}
+
 	addr := flag.String("addr", ":52020", "WebTransport listen address (UDP)")
 	webAddr := flag.String("web", ":52022", "Web UI listen address (TCP)")
 	fingerprintOnly := flag.Bool("fingerprint", false, "print the SHA-256 fingerprint and exit")
@@ -159,9 +176,12 @@ func main() {
 	flag.StringVar(&inputMode, "input", "on", "host input injection: on|off")
 	var allowOrigins stringList
 	flag.Var(&allowOrigins, "allow-origin", "additional allowed browser Origin for WebTransport upgrades (repeatable, e.g. https://distance.example.com); \"*\" allows any")
-	tokenFile := flag.String("token-file", "", "viewer token file; generated on first run (default <config dir>/viewer-token)")
-	printToken := flag.Bool("print-token", false, "print the viewer token and exit")
+	tokenFile := flag.String("token-file", "", "legacy viewer token file; generated on first run (default <config dir>/viewer-token)")
+	printToken := flag.Bool("print-token", false, "print the legacy viewer token and exit")
+	legacyTokenAuth := flag.Bool("legacy-token", false, "also accept the legacy shared viewer token for /wt (disabled by default)")
+	configDirOverride := flag.String("config-dir", "", "agent config directory (default ~/.config/distancedesktop)")
 	flag.Parse()
+	cfgDir := chosenConfigDir(*configDirOverride)
 	if inputMode != "on" && inputMode != "off" {
 		log.Fatal("--input must be on or off")
 	}
@@ -170,7 +190,7 @@ func main() {
 	readViewerToken := func() string {
 		path := *tokenFile
 		if path == "" {
-			path = filepath.Join(configDir(), "viewer-token")
+			path = filepath.Join(cfgDir, "viewer-token")
 		}
 		token, err := loadOrCreateToken(path)
 		if err != nil {
@@ -202,19 +222,24 @@ func main() {
 
 	var tlsConfig *tls.Config
 	var cm *certManager
+	var spkiHash func() []byte
 
 	if *customCert != "" && *customKey != "" {
 		cer, err := tls.LoadX509KeyPair(*customCert, *customKey)
 		if err != nil {
 			log.Fatalf("load cert: %v", err)
 		}
+		if len(cer.Certificate) == 0 {
+			log.Fatal("load cert: empty certificate chain")
+		}
+		spkiHash = staticCertSPKIHash(cer.Certificate[0])
 		tlsConfig = &tls.Config{
 			Certificates: []tls.Certificate{cer},
 			NextProtos:   []string{"h3"},
 		}
 	} else {
 		var err error
-		cm, err = newCertManager(configDir())
+		cm, err = newCertManager(cfgDir)
 		if err != nil {
 			log.Fatalf("cert manager: %v", err)
 		}
@@ -222,10 +247,20 @@ func main() {
 			fmt.Println(cm.FingerprintHex())
 			return
 		}
+		spkiHash = certManagerSPKIHash(cm)
 		tlsConfig = cm.TLSConfig()
 	}
 
-	viewerToken := readViewerToken()
+	devices, err := loadOrCreateDeviceStore(deviceStorePath(cfgDir))
+	if err != nil {
+		log.Fatalf("device store: %v", err)
+	}
+	pairing := newPairingService(cfgDir, devices, spkiHash)
+
+	viewerToken := ""
+	if *legacyTokenAuth {
+		viewerToken = readViewerToken()
+	}
 	wtUpgrader := &webtransport.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
 			origin := r.Header.Get("Origin")
@@ -274,12 +309,13 @@ func main() {
 
 	wtMux := http.NewServeMux()
 
-	wtMux.HandleFunc("/wt", wtHandler(wtUpgrader, cm, viewerToken))
+	pairing.registerRoutes(wtMux)
+	wtMux.HandleFunc("/wt", wtHandler(wtUpgrader, cm, pairing, viewerToken))
 
 	wtServer.H3.Handler = wtMux
 
 	log.Printf("local IPs: %v", localIPs())
-	log.Printf("viewers must present the token in %s (show it with --print-token)", *tokenFile)
+	log.Printf("viewers must pair with `distance-agent pair` and authenticate for a ticket")
 
 	udpAddr, err := net.ResolveUDPAddr("udp", *addr)
 	if err != nil {
@@ -299,7 +335,7 @@ func main() {
 
 	if cm != nil {
 		go certRotationLoop(cm)
-		go startWebUI(*webAddr, cm)
+		go startWebUI(*webAddr, cm, pairing)
 	}
 
 	sig := make(chan os.Signal, 1)

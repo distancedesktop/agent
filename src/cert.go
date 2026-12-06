@@ -37,6 +37,9 @@ type certManager struct {
 }
 
 func configDir() string {
+	if v := os.Getenv("DISTANCE_CONFIG_DIR"); v != "" {
+		return v
+	}
 	if v := os.Getenv("XDG_CONFIG_HOME"); v != "" {
 		return filepath.Join(v, "distancedesktop")
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"log"
 	"net"
@@ -21,7 +22,7 @@ var webDistFS embed.FS
 //
 // HTTPS (not plaintext HTTP) is required so the page is a secure context and
 // can open a WebTransport connection with a pinned self-signed certificate.
-func startWebUI(addr string, cm *certManager) {
+func startWebUI(addr string, cm *certManager, pairing *pairingService) {
 	sub, err := fs.Sub(webDistFS, "web/dist")
 	if err != nil {
 		log.Fatalf("web ui: embed sub: %v", err)
@@ -29,11 +30,15 @@ func startWebUI(addr string, cm *certManager) {
 	fileServer := http.FileServer(http.FS(sub))
 
 	mux := http.NewServeMux()
+	if pairing != nil {
+		pairing.registerRoutes(mux)
+	}
 	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
 		ips := localIPs()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"fingerprint": cm.FingerprintHex(),
+			"spki_hash":   fmt.Sprintf("%x", certManagerSPKIHash(cm)()),
 			"ips":         ips,
 		})
 	})
