@@ -17,6 +17,13 @@ func lockDeviceStore(path string) (*deviceStoreLock, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The lock file itself must not be openable by other local users. Otherwise
+	// anyone who inherits access from a permissive config directory can hold its
+	// byte-range lock and stall every device-store read or write.
+	if err := restrictTokenFile(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
 	overlapped := &windows.Overlapped{}
 	if err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, overlapped); err != nil {
 		f.Close()
