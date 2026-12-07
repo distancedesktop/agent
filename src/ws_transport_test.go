@@ -152,6 +152,98 @@ func TestEncryptedWebSocketHandshakeAndControl(t *testing.T) {
 	}
 }
 
+func TestEncryptedWebSocketAcceptsEarlierPairingSessionKey(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstKey := make([]byte, 32)
+	secondKey := make([]byte, 32)
+	if _, err := rand.Read(firstKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(secondKey); err != nil {
+		t.Fatal(err)
+	}
+	device, err := store.addDeviceWithSessionKey(clientPub, "ws test first address", firstKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.addDeviceWithSessionKey(clientPub, "ws test second address", secondKey); err != nil {
+		t.Fatal(err)
+	}
+
+	certHash := make([]byte, sha256.Size)
+	spki := make([]byte, sha256.Size)
+	pairing := newPairingService(dir, store, func() []byte { return spki }, func() []byte { return certHash })
+	server := httptest.NewServer(wsHandler(pairing, 55220, func() []byte { return certHash }))
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+
+	for name, key := range map[string][]byte{"first pairing key": firstKey, "second pairing key": secondKey} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, _, err := websocket.Dial(ctx, wsURL, nil)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.CloseNow()
+			clientNonce, err := randomBytes(16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Write(ctx, websocket.MessageText, wsJSON(wsClientHello{
+				Type:       "client-hello",
+				DeviceID:   device.DeviceID,
+				Nonce:      b64.EncodeToString(clientNonce),
+				Encryption: wsEncryptionVersion,
+			})); err != nil {
+				t.Fatal(err)
+			}
+			var hello wsServerHello
+			if err := readWSJSONText(ctx, conn, &hello); err != nil {
+				t.Fatal(err)
+			}
+			serverNonce, err := decodeWSNonce(hello.Nonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientToServer, serverToClient, err := wsTrafficKeys(key, clientNonce, serverNonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secure := &wsSecureChannel{conn: conn, sendAEAD: clientToServer, recvAEAD: serverToClient}
+			if err := secure.writeEncrypted(ctx, wsKindControl, wsJSON(wsClientAuth{
+				Type:        "client-auth",
+				ClientNonce: b64.EncodeToString(clientNonce),
+				ServerNonce: b64.EncodeToString(serverNonce),
+			})); err != nil {
+				t.Fatal(err)
+			}
+			kind, payload, err := secure.readEncrypted(ctx)
+			if err != nil {
+				t.Fatalf("read server auth: %v", err)
+			}
+			if kind != wsKindControl {
+				t.Fatalf("server auth kind %d", kind)
+			}
+			var auth wsServerAuth
+			if err := json.Unmarshal(payload, &auth); err != nil {
+				t.Fatal(err)
+			}
+			if auth.Type != "server-auth" {
+				t.Fatalf("bad server auth: %+v", auth)
+			}
+		})
+	}
+}
+
 func hexString(b []byte) string {
 	const digits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)

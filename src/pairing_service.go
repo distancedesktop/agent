@@ -551,16 +551,29 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (s *pairingService) sessionKeyForDevice(deviceID string) ([]byte, bool) {
+func (s *pairingService) sessionKeysForDevice(deviceID string) ([][]byte, bool) {
 	d, _, ok, err := s.store.lookupDevice(deviceID)
-	if err != nil || !ok || d.SessionKey == "" {
+	if err != nil || !ok {
 		return nil, false
 	}
-	key, err := b64.DecodeString(d.SessionKey)
-	if err != nil || len(key) != 32 {
-		return nil, false
+	encoded := append([]string(nil), d.SessionKeys...)
+	if d.SessionKey != "" && !stringSliceContains(encoded, d.SessionKey) {
+		encoded = append([]string{d.SessionKey}, encoded...)
 	}
-	return key, true
+	keys := make([][]byte, 0, len(encoded))
+	seen := map[string]struct{}{}
+	for _, value := range encoded {
+		key, err := b64.DecodeString(value)
+		if err != nil || len(key) != 32 {
+			continue
+		}
+		if _, dup := seen[value]; dup {
+			continue
+		}
+		seen[value] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys, len(keys) > 0
 }
 
 // issueTicket mints a single-use ticket inside an already authenticated

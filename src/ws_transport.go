@@ -114,15 +114,8 @@ func (c *wsSecureChannel) writeEncrypted(ctx context.Context, kind byte, payload
 	return c.conn.Write(ctx, websocket.MessageBinary, msg)
 }
 
-func (c *wsSecureChannel) readEncrypted(ctx context.Context) (byte, []byte, error) {
-	typ, msg, err := c.conn.Read(ctx)
-	if err != nil {
-		return 0, nil, err
-	}
-	if typ != websocket.MessageBinary {
-		return 0, nil, errors.New("expected encrypted binary websocket message")
-	}
-	if len(msg) < wsNonceSize+c.sendAEAD.Overhead()+1 {
+func (c *wsSecureChannel) decryptMessage(msg []byte) (byte, []byte, error) {
+	if len(msg) < wsNonceSize+c.recvAEAD.Overhead()+1 {
 		return 0, nil, errors.New("encrypted websocket message too short")
 	}
 	counter := binary.BigEndian.Uint64(msg[4:wsNonceSize])
@@ -138,6 +131,17 @@ func (c *wsSecureChannel) readEncrypted(ctx context.Context) (byte, []byte, erro
 		return 0, nil, errors.New("encrypted websocket message missing kind")
 	}
 	return plaintext[0], plaintext[1:], nil
+}
+
+func (c *wsSecureChannel) readEncrypted(ctx context.Context) (byte, []byte, error) {
+	typ, msg, err := c.conn.Read(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if typ != websocket.MessageBinary {
+		return 0, nil, errors.New("expected encrypted binary websocket message")
+	}
+	return c.decryptMessage(msg)
 }
 
 type wsSessionTransport struct {
@@ -310,7 +314,7 @@ func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *p
 		failWSHandshake(conn, "invalid websocket handshake")
 		return
 	}
-	sessionKey, ok := pairing.sessionKeyForDevice(hello.DeviceID)
+	sessionKeys, ok := pairing.sessionKeysForDevice(hello.DeviceID)
 	if !ok {
 		failWSHandshake(conn, "pair again")
 		return
@@ -328,19 +332,31 @@ func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *p
 		return
 	}
 
-	clientToServer, serverToClient, err := wsTrafficKeys(sessionKey, clientNonce, serverNonce)
-	if err != nil {
-		failWSHandshake(conn, "internal error")
-		return
-	}
-	secure := &wsSecureChannel{conn: conn, sendAEAD: serverToClient, recvAEAD: clientToServer}
-	kind, payload, err := secure.readEncrypted(handshakeCtx)
-	if err != nil || kind != wsKindControl {
+	typ, encryptedAuth, err := conn.Read(handshakeCtx)
+	if err != nil || typ != websocket.MessageBinary {
 		failWSHandshake(conn, "websocket authentication failed")
 		return
 	}
-	var auth wsClientAuth
-	if err := json.Unmarshal(payload, &auth); err != nil || auth.Type != "client-auth" || auth.ClientNonce != hello.Nonce || auth.ServerNonce != b64.EncodeToString(serverNonce) {
+	var secure *wsSecureChannel
+	for _, sessionKey := range sessionKeys {
+		clientToServer, serverToClient, err := wsTrafficKeys(sessionKey, clientNonce, serverNonce)
+		if err != nil {
+			failWSHandshake(conn, "internal error")
+			return
+		}
+		candidate := &wsSecureChannel{conn: conn, sendAEAD: serverToClient, recvAEAD: clientToServer}
+		kind, payload, err := candidate.decryptMessage(encryptedAuth)
+		if err != nil || kind != wsKindControl {
+			continue
+		}
+		var candidateAuth wsClientAuth
+		if err := json.Unmarshal(payload, &candidateAuth); err != nil || candidateAuth.Type != "client-auth" || candidateAuth.ClientNonce != hello.Nonce || candidateAuth.ServerNonce != b64.EncodeToString(serverNonce) {
+			continue
+		}
+		secure = candidate
+		break
+	}
+	if secure == nil {
 		failWSHandshake(conn, "websocket authentication failed")
 		return
 	}
