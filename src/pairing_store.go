@@ -263,11 +263,15 @@ func (s *deviceStore) removeDevice(id string) (bool, error) {
 		if !ok {
 			return nil
 		}
-		delete(s.file.Devices, id)
-		if err := s.saveLocked(); err != nil {
+		// Mark first: a marker-write failure happens before the pairing is
+		// committed as removed, so the CLI error is retryable. If the later
+		// device-store write fails, the marker is fail-closed and a retry can
+		// still complete the removal.
+		if err := markDeviceRevoked(filepath.Dir(s.path), id); err != nil {
 			return err
 		}
-		if err := markDeviceRevoked(filepath.Dir(s.path), id); err != nil {
+		delete(s.file.Devices, id)
+		if err := s.saveLocked(); err != nil {
 			return err
 		}
 		removed = true
