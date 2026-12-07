@@ -10,23 +10,27 @@ Capture and encode in one process. The agent spawns it per stream (and briefly f
 
 ## agent (this dir)
 
-Spawns captured, forwards its encoded access units over WebTransport/QUIC.
+Spawns captured, forwards its encoded access units over an encrypted WebSocket control transport, and opportunistically upgrades that session to WebTransport/QUIC when the browser and network support it.
 
 ### Ports
 
 | Port | Transport | Purpose |
 |------|-----------|---------|
-| 52020 | UDP | WebTransport — `/wt` for JSON control + uni-stream media (QUIC over UDP) |
-| 52021 | TCP | Plaintext `GET /fingerprint` endpoint (the fingerprint is not an authentication secret) |
-| 52022 | TCP | Web UI (HTTPS, fingerprint display) |
+| 52020 | UDP | WebTransport upgrade endpoint — `/wt` for JSON control + uni-stream media (QUIC over UDP) |
+| 52021 | TCP | Plaintext pairing/API endpoint plus encrypted WebSocket `/ws` for self-signed agents |
+| 52022 | TCP | HTTPS web UI, pairing API and encrypted WebSocket `/ws` (the WSS path for CA-trusted agents) |
 
 ### Protocol
 
-**Endpoint**: `https://<server>:52020/wt` (WebTransport, QUIC over UDP)
+**Initial endpoint**: `ws://<server>:52021/ws` for a self-signed agent, or `wss://<server>:52022/ws` when the agent has a CA-trusted certificate.
 
-Each client gets one `WebTransport` session with:
-- **1 bidirectional stream** for JSON control messages (client-initiated)
-- **1 unidirectional stream** for binary video (server-initiated after `start`)
+The plaintext WebSocket is not plaintext application data: after pairing, client and agent use the pairing-derived HKDF key to perform a nonce-bound handshake and seal every binary WebSocket message with AES-256-GCM. Frame types inside the encrypted envelope are control JSON or binary video. A browser page served over HTTPS cannot use the plaintext `ws://` fallback because of mixed-content rules; that path is for the desktop app or an HTTP-served client.
+
+When the encrypted WebSocket session is established, the agent returns WebTransport upgrade metadata including a single-use ticket and, for self-signed certificates, the current certificate hash. If browser WebTransport and UDP are available, the client opens `https://<server>:52020/wt?ticket=<ticket>`, pins the hash for a self-signed cert, and retires the WebSocket before streaming. If the upgrade fails, the already-established encrypted WebSocket remains the transport.
+
+Each client then has one logical session with:
+- one control channel for JSON messages (a WebTransport bidirectional stream, or encrypted WebSocket control frames)
+- one video channel (a WebTransport server-initiated unidirectional stream, or encrypted WebSocket video frames)
 
 JSON control messages (bidirectional stream):
 ```json
@@ -37,7 +41,7 @@ JSON control messages (bidirectional stream):
 {"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}  // sent on cert rotation
 ```
 
-Video uni-stream records use one record per access unit:
+Video records use one record per access unit. On WebTransport they are written to the video unidirectional stream; on WebSocket the same record bytes are the payload of encrypted video frames:
 
 | Bytes | Description |
 |-------|-------------|
@@ -92,8 +96,10 @@ phases are `start`, `move`, `end`, `cancel`. Additional contacts are ignored.
 
 Every `/wt` upgrade must carry a short-lived, single-use authentication ticket
 (`/wt?ticket=<ticket>` or `Authorization: Bearer <ticket>`), or it is refused
-with 401 before any session exists. Tickets are issued by the pairing identity
-protocol, which replaces the shared viewer token:
+with 401 before any session exists. Tickets are minted inside an authenticated
+encrypted WebSocket session for the WebTransport upgrade; they are never placed
+in a plaintext WebSocket URL. The pairing identity protocol replaces the shared
+viewer token:
 
 - `distance-agent pair` creates a random 6-digit code, prints it and opens a
   5-minute pairing window with at most 5 wrong attempts. The window is shared
@@ -101,16 +107,18 @@ protocol, which replaces the shared viewer token:
   with an already-running agent using the same config dir.
 - `POST /pair/v1/start` and `/pair/v1/finish` run SPAKE2 over edwards25519 and
   exchange Ed25519 device identity keys in AES-256-GCM sealed boxes.
-- `POST /auth/v1/challenge` and `/auth/v1/response` authenticate a stored
-  device key with a nonce signature and return a 60-second single-use ticket
-  plus the agent's current SPKI and certificate hashes. Clients use those
-  current hashes for WebTransport, so certificate rotation does not require
-  re-pairing.
+- Pairing also derives a session key used by the encrypted WebSocket
+  transport. Re-pairing the same browser identity through another address adds
+  another pairing-instance key rather than invalidating the first address.
+- `POST /auth/v1/challenge` and `/auth/v1/response` are the legacy HTTPS-only
+  device-key ticket flow. They are not served on the plaintext port because
+  their ticket is a bearer credential.
 - `distance-agent devices` lists paired devices; `distance-agent unpair
   <device_id>` revokes one. Identity and device state live in `<config
   dir>/devices.json` (mode 0600).
-- The endpoints are served on the TCP web UI (`:52022`) and the HTTP/3
-  WebTransport listener. The browser viewer uses the TCP endpoints.
+- The PAKE pairing endpoints are served on both `:52021` and `:52022`; the
+  legacy ticket-issuing endpoints remain HTTPS-only. `/api/info` advertises the
+  certificate hashes, WebTransport port and WebSocket support.
 
 ### Origin checks
 
@@ -129,23 +137,24 @@ passed with `--allow-origin`.
 - No CA chain, no `security add-trusted-cert` needed
 
 ### Client connection (browser JavaScript)
-`ticket` is the one-time ticket returned by `/auth/v1/response`.
+The client first opens the encrypted WebSocket endpoint, then uses the upgrade metadata returned in its encrypted `server-auth` message:
 ```js
-const transport = new WebTransport(`https://${ip}:52020/wt?ticket=${encodeURIComponent(ticket)}`, {
-  serverCertificateHashes: [{
+const transport = new WebTransport(upgrade.url, {
+  serverCertificateHashes: upgrade.fingerprint ? [{
     algorithm: "sha-256",
     value: new Uint8Array(fingerprintBytes)
-  }]
+  }] : []
 });
 await transport.ready;
 const stream = await transport.createBidirectionalStream();
 ```
+If that upgrade fails or WebTransport is unavailable, the client keeps using the encrypted WebSocket.
 
-**Note**: MoQ integration has been removed. The agent now publishes video exclusively over WebTransport unidirectional streams using the framed H.264 format above.
+**Note**: MoQ integration has been removed. Video uses the framed H.264 format above on either transport.
 
 ### Web UI
 
-Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digit code, authenticating with its stored device key and choosing a display. `/api/info` exposes the current certificate fingerprint, SPKI hash and LAN IPs.
+Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digit code, connecting over the encrypted WebSocket transport and choosing a display. `/api/info` exposes the current certificate fingerprint, SPKI hash, WebTransport port and LAN IPs.
 
 ### Flags
 
@@ -153,7 +162,7 @@ Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digi
 |------|---------|
 | `--addr :52020` | WebTransport listen address (UDP) |
 | `--web :52022` | Web UI listen address (TCP) |
-| `--http :52021` | Plaintext fingerprint endpoint listen address (TCP; empty disables) |
+| `--http :52021` | Plaintext pairing/API and encrypted WebSocket listen address (TCP; empty disables) |
 | `--fingerprint` | Print SHA-256 fingerprint and exit |
 | `--cert cert.pem` | Custom TLS certificate (ECDSA P-256 PEM) |
 | `--key key.pem` | Custom TLS private key (ECDSA P-256 PEM) |
@@ -218,9 +227,10 @@ and the next input event builds a fresh injector once the server is back.
 2. Generates new ECDSA P-256 cert, saves to disk
 3. Sends `{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}` to all connected subs
 4. Client caches the new fingerprint for its next reconnect
-5. Even if the broadcast is missed, `/auth/v1/response` returns the current
-   hashes after device authentication, and plaintext `GET /fingerprint` on the
-   HTTP port returns the current certificate fingerprint as a hex string
+5. Even if the broadcast is missed, the next encrypted WebSocket handshake
+   returns the current WebTransport upgrade hash, and plaintext
+   `GET /fingerprint` on the HTTP port returns the current certificate
+   fingerprint as a hex string
 
 **Caveat:** the rotation broadcast only reaches sessions subscribed to a *live*
 stream — `broadcastControlMsg` returns early when no stream is active, and
@@ -228,10 +238,9 @@ subscribers are only registered when a stream exists at connect time. A
 connected-but-idle client is not notified, but still receives current hashes
 when it next authenticates.
 
-**With `--cert`/`--key`** there is no cert manager at all: no fingerprint push,
-no rotation loop, and no web UI on `:52022`. That is the reverse-proxy /
-publicly-trusted-cert mode, where clients connect without
-`serverCertificateHashes`.
+**With `--cert`/`--key`** there is no cert manager: no fingerprint push and no
+rotation loop. That is the reverse-proxy / publicly-trusted-cert mode, where
+clients use WSS and WebTransport without `serverCertificateHashes`.
 
 ## Dependencies
 
