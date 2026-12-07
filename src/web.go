@@ -3,20 +3,15 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/tls"
-	"embed"
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 )
-
-//go:embed web/dist
-var webDistFS embed.FS
 
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,17 +105,10 @@ func startPlaintextHTTP(addr string, pairing *pairingService, spkiHash, certHash
 	}
 }
 
-// startWebUI serves the built distance-web single-page app (web/dist), the
-// pairing API and the encrypted WebSocket transport over HTTPS. When the
-// certificate is CA-trusted this is the WSS path; with the generated
-// self-signed cert it remains useful after the browser cert click-through.
-func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int, includeCertPin bool) {
-	sub, err := fs.Sub(webDistFS, "web/dist")
-	if err != nil {
-		log.Fatalf("web ui: embed sub: %v", err)
-	}
-	fileServer := http.FileServer(http.FS(sub))
-
+// startHTTPSAPI serves the pairing API and encrypted WebSocket transport over
+// HTTPS. When the certificate is CA-trusted this is the WSS path. The agent no
+// longer embeds a browser UI; operators self-host the standalone client.
+func startHTTPSAPI(addr string, baseTLSConfig *tls.Config, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int, includeCertPin bool) {
 	mux := http.NewServeMux()
 	if pairing != nil {
 		pairing.registerRoutes(mux)
@@ -132,25 +120,6 @@ func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService,
 		agentInfoResponse(w, spkiHash, certHash, wtPort)
 	})
 	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash, includeCertPin))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// SPA fallback: known files are served directly, everything else falls
-		// back to index.html so client-side routing works.
-		path := strings.TrimPrefix(r.URL.Path, "/")
-		if path == "" {
-			path = "index.html"
-		}
-		if _, statErr := fs.Stat(sub, path); statErr != nil {
-			data, readErr := fs.ReadFile(sub, "index.html")
-			if readErr != nil {
-				http.Error(w, "not found", http.StatusNotFound)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Write(data)
-			return
-		}
-		fileServer.ServeHTTP(w, r)
-	})
 
 	tlsCfg := baseTLSConfig.Clone()
 	tlsCfg.NextProtos = []string{"h2", "http/1.1"}
@@ -165,9 +134,9 @@ func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
-	log.Printf("Web UI, pairing API and WSS on https://%s", addr)
+	log.Printf("HTTPS pairing API and WSS on https://%s", addr)
 	if err := srv.ListenAndServeTLS("", ""); err != nil {
-		log.Printf("web ui: %v", err)
+		log.Printf("https api: %v", err)
 	}
 }
 

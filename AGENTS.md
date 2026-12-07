@@ -18,7 +18,7 @@ Spawns captured, forwards its encoded access units over an encrypted WebSocket c
 |------|-----------|---------|
 | 52020 | UDP | WebTransport upgrade endpoint — `/wt` for JSON control + uni-stream media (QUIC over UDP) |
 | 52021 | TCP | Plaintext pairing/API endpoint plus encrypted WebSocket `/ws` for self-signed agents |
-| 52022 | TCP | HTTPS web UI, pairing API and encrypted WebSocket `/ws` (the WSS path for CA-trusted agents) |
+| 52022 | TCP | HTTPS pairing API and encrypted WebSocket `/ws` (the WSS path for CA-trusted agents) |
 
 ### Protocol
 
@@ -122,10 +122,12 @@ viewer token:
 
 ### Origin checks
 
-WT upgrades accept an empty `Origin`, an `Origin` matching the request `Host`,
-and the agent's own `https://<host>:<webPort>`. A viewer served from any other
-origin (reverse proxy, separate web deployment) is rejected unless that origin is
-passed with `--allow-origin`.
+WT upgrades allow any browser `Origin` by default. Pairing and tickets are
+explicit cryptographic credentials rather than ambient browser authority, and
+the standalone client is normally self-hosted on its own origin. Operators can
+opt into restrictions with one or more `--allow-origin` flags; then an empty
+`Origin`, an `Origin` matching the request `Host`, and the configured origins
+are accepted.
 
 ### Cert system
 
@@ -152,16 +154,19 @@ If that upgrade fails or WebTransport is unavailable, the client keeps using the
 
 **Note**: MoQ integration has been removed. Video uses the framed H.264 format above on either transport.
 
-### Web UI
+### Client hosting
 
-Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digit code, connecting over the encrypted WebSocket transport and choosing a display. `/api/info` exposes the current certificate fingerprint, SPKI hash, WebTransport port and LAN IPs.
+The agent does not embed a browser UI. Self-host the standalone Distance client
+and pair it with the six-digit code; `:52022` is only the HTTPS pairing/API and
+WSS endpoint. `/api/info` exposes the current certificate fingerprint, SPKI
+hash, WebTransport port and LAN IPs.
 
 ### Flags
 
 | Flag | Purpose |
 |------|---------|
 | `--addr :52020` | WebTransport listen address (UDP) |
-| `--web :52022` | Web UI listen address (TCP) |
+| `--web :52022` | HTTPS API/WSS listen address (TCP) |
 | `--http :52021` | Plaintext pairing/API and encrypted WebSocket listen address (TCP; empty disables) |
 | `--fingerprint` | Print SHA-256 fingerprint and exit |
 | `--cert cert.pem` | Custom TLS certificate (ECDSA P-256 PEM) |
@@ -171,7 +176,7 @@ Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digi
 | `--sunshine "addr=host:47989"` | Sunshine/Moonlight host address |
 | `--vnc "addr=host:5901"` | VNC server address |
 | `--rdp "addr=host:3389"` | RDP server address |
-| `--allow-origin <origin>` | Additional allowed browser `Origin` for WT upgrades (repeatable; `*` allows any). Needed when the viewer is hosted somewhere other than the agent's own `:52022`, e.g. behind a reverse proxy. |
+| `--allow-origin <origin>` | Restrict browser `Origin` for WT upgrades (repeatable; `*` allows any). By default any origin is allowed because self-hosted clients use their own origin. |
 | `--config-dir <path>` | Agent config directory containing identity, devices, pairing window and certs |
 | `--dry-run` | List displays via the selected backend and exit |
 
@@ -249,19 +254,6 @@ clients use WSS and WebTransport without `serverCertificateHashes`.
 
 ## Build
 
-The embedded viewer is a separate Vite app in `src/web`, not a build of the
-standalone client repository. Rebuild and commit its tracked `dist` assets before
-building the agent; changing the source alone does not update an existing binary.
-
 ```sh
-cd src/web
-npm ci
-npm run build
-node --test tests/video.test.mjs
-cd ../..
 go build -o build/agent ./src
-```
-
-```sh
-go build -o agent .
 ```

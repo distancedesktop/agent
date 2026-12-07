@@ -158,7 +158,7 @@ func main() {
 	}
 
 	addr := flag.String("addr", ":52020", "WebTransport listen address (UDP)")
-	webAddr := flag.String("web", ":52022", "Web UI listen address (TCP)")
+	webAddr := flag.String("web", ":52022", "HTTPS API/WSS listen address (TCP)")
 	httpAddr := flag.String("http", ":52021", "plaintext pairing API and encrypted WebSocket listen address (TCP; empty disables)")
 	fingerprintOnly := flag.Bool("fingerprint", false, "print the SHA-256 fingerprint and exit")
 	customCert := flag.String("cert", "", "TLS certificate path (ECDSA P-256 PEM)")
@@ -174,7 +174,7 @@ func main() {
 	var inputMode string
 	flag.StringVar(&inputMode, "input", "on", "host input injection: on|off")
 	var allowOrigins stringList
-	flag.Var(&allowOrigins, "allow-origin", "additional allowed browser Origin for WebTransport upgrades (repeatable, e.g. https://distance.example.com); \"*\" allows any")
+	flag.Var(&allowOrigins, "allow-origin", "restrict WebTransport upgrades to this browser Origin (repeatable, e.g. https://distance.example.com); default allows any")
 	configDirOverride := flag.String("config-dir", "", "agent config directory (default ~/.config/distancedesktop)")
 	flag.Parse()
 	cfgDir := chosenConfigDir(*configDirOverride)
@@ -248,6 +248,13 @@ func main() {
 
 	wtUpgrader := &webtransport.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
+			// Pairing and tickets are explicit cryptographic credentials, not ambient
+			// browser authority. Since the agent no longer embeds the viewer, a
+			// self-hosted client is normally cross-origin; only restrict origins
+			// when the operator explicitly configures them.
+			if len(allowOrigins) == 0 {
+				return true
+			}
 			origin := r.Header.Get("Origin")
 			if origin == "" {
 				return true
@@ -256,19 +263,6 @@ func main() {
 			if origin == "https://"+host || origin == "http://"+host {
 				return true
 			}
-			if *webAddr != "" {
-				_, webPort, _ := net.SplitHostPort(*webAddr)
-				hostname, _, _ := net.SplitHostPort(host)
-				if hostname == "" {
-					hostname = host
-				}
-				allowedWebOrigin := "https://" + net.JoinHostPort(hostname, webPort)
-				if origin == allowedWebOrigin {
-					return true
-				}
-			}
-			// Operator-supplied origins, for viewers hosted elsewhere (reverse
-			// proxy, CDN, separate web deployment).
 			for _, allowed := range allowOrigins {
 				if allowed == "*" || allowed == origin {
 					return true
@@ -329,7 +323,7 @@ func main() {
 		go certRotationLoop(cm)
 	}
 	if *webAddr != "" {
-		go startWebUI(*webAddr, tlsConfig, pairing, spkiHash, certHash, boundWTPort, cm != nil)
+		go startHTTPSAPI(*webAddr, tlsConfig, pairing, spkiHash, certHash, boundWTPort, cm != nil)
 	}
 
 	sig := make(chan os.Signal, 1)
