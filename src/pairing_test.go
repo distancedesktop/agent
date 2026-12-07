@@ -334,6 +334,32 @@ func TestRevocationMarkerBlocksStoredPairingUntilRepaired(t *testing.T) {
 	}
 }
 
+func TestAddDeviceFailsWhenRevocationLedgerIsInvalid(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(revocationLedgerPath(dir), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.addDevice(pub, "laptop")
+	if err == nil {
+		t.Fatal("addDevice succeeded with an invalid revocation ledger")
+	}
+	devices, lookupErr := store.listDevices()
+	if lookupErr != nil {
+		t.Fatal(lookupErr)
+	}
+	if len(devices) != 0 {
+		t.Fatalf("unusable pairing was stored: %+v", devices)
+	}
+}
+
 func TestAuthChallengeStoreErrorIsNotRevocation(t *testing.T) {
 	svc, dir := newTestPairingService(t)
 	srv := startPairingHTTPServer(t, svc)

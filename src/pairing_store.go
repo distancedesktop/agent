@@ -210,6 +210,12 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			PairedAt: now,
 			LastSeen: now,
 		}
+		// Do not report a pairing successful when the revocation ledger is
+		// unreadable: lookupDevice correctly refuses authentication in that
+		// state, so the new device would otherwise be unusable immediately.
+		if _, err := readRevokedDevices(filepath.Dir(s.path)); err != nil {
+			return err
+		}
 		s.file.Devices[d.DeviceID] = d
 		if err := s.saveLocked(); err != nil {
 			return err
