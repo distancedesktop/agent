@@ -256,7 +256,7 @@ func main() {
 			if origin == "https://"+host || origin == "http://"+host {
 				return true
 			}
-			if cm != nil && *webAddr != "" {
+			if *webAddr != "" {
 				_, webPort, _ := net.SplitHostPort(*webAddr)
 				hostname, _, _ := net.SplitHostPort(host)
 				if hostname == "" {
