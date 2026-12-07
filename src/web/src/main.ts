@@ -111,7 +111,7 @@ window.addEventListener('keydown', (e) => {
 function wsURL(apiBase: string): string {
   const u = new URL(apiBase)
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'
-  u.pathname = '/ws'
+  u.pathname = `${u.pathname.replace(/\/$/, '')}/ws`
   u.search = ''
   u.hash = ''
   return u.toString()
