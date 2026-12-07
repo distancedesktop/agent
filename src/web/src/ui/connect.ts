@@ -115,7 +115,7 @@ export class ConnectScreen {
     }
   }
 
-  private async doConnect(apiBaseRaw: string, code?: string, name?: string, auto = false): Promise<void> {
+  private async doConnect(apiBaseRaw: string, code?: string, name?: string, auto = false, retriedAuth = false): Promise<void> {
     const apiBase = normalizeAPIBase(apiBaseRaw)
     if (!apiBase) {
       toast('Enter the agent web address', 'err')
@@ -152,6 +152,13 @@ export class ConnectScreen {
     } catch (e) {
       const err = e as Error & { status?: number }
       if (err.status === 401) {
+        // A restored second tab can supersede this tab's outstanding auth
+        // challenge. Retry once with a fresh challenge before treating the
+        // pairing itself as revoked.
+        if (code === undefined && !retriedAuth) {
+          await this.doConnect(apiBaseRaw, code, name, auto, true)
+          return
+        }
         await pair.deletePairing(apiBase)
         toast('This device was unpaired. Pair again.', 'err')
         this.render()

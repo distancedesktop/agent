@@ -177,3 +177,41 @@ test('rejected automatic start falls back to the display picker', async () => {
   startError(new Error('display rejected'))
   assert.match(textOf(root), /Choose a display/)
 })
+
+test('a superseded auth challenge is retried before forgetting the pairing', async () => {
+  installFakeDOM()
+  const { ConnectScreen } = await import(bundlePath)
+  const stored = pairedRecord('cert-hash')
+  let authCalls = 0
+  let deleteCalls = 0
+  let connectCalls = 0
+  const screen = new ConnectScreen(new FakeElement('div'), {
+    connectAndList: async () => {
+      connectCalls++
+      return displays
+    },
+    startStream: () => {},
+    pairing: {
+      loadPairingRecord: async () => stored,
+      authenticate: async () => {
+        authCalls++
+        if (authCalls === 1) {
+          const err = new Error('Pair again')
+          err.status = 401
+          throw err
+        }
+        return { ticket: 'ticket', fingerprint: 'cert-hash', wtPort: 52020, record: stored }
+      },
+      loadLastDisplay: async () => 1,
+      saveLastDisplay: async () => {},
+      deletePairing: async () => {
+        deleteCalls++
+      },
+      pairWithAgent: async () => stored
+    }
+  })
+  await screen.render(true)
+  assert.equal(authCalls, 2)
+  assert.equal(deleteCalls, 0)
+  assert.equal(connectCalls, 1)
+})
