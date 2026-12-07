@@ -74,6 +74,11 @@ func (w *pairingAuditWatcher) pollRevocations() {
 		currentDevices[deviceID] = struct{}{}
 		key := deviceID + "\x00" + revokedAt
 		current[key] = struct{}{}
+		if w.store != nil {
+			if _, _, paired, err := w.store.lookupDevice(deviceID); err == nil && paired {
+				continue
+			}
+		}
 		if _, seen := w.seenRevocations[key]; seen {
 			continue
 		}

@@ -198,7 +198,7 @@ func sanitizeDeviceName(name string) string {
 func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevice, error) {
 	var d pairedDevice
 	err := s.withFreshStore(func() error {
-		now := time.Now().UTC().Format(time.RFC3339)
+		now := time.Now().UTC().Format(time.RFC3339Nano)
 		name = sanitizeDeviceName(name)
 		if name == "" {
 			name = "Unnamed device"
@@ -210,14 +210,14 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			PairedAt: now,
 			LastSeen: now,
 		}
-		// Clear any earlier revocation marker before committing the re-pair.
-		// If the save then fails, the device simply remains absent; it does not
-		// regain access with the old pairing record.
-		if err := clearDeviceRevoked(filepath.Dir(s.path), d.DeviceID); err != nil {
+		s.file.Devices[d.DeviceID] = d
+		if err := s.saveLocked(); err != nil {
 			return err
 		}
-		s.file.Devices[d.DeviceID] = d
-		return s.saveLocked()
+		// Revocation markers are timestamped, so this cleanup is best-effort:
+		// even a stale marker cannot make the newly saved pairing inactive.
+		_ = clearDeviceRevoked(filepath.Dir(s.path), d.DeviceID)
+		return nil
 	})
 	return d, err
 }
@@ -236,7 +236,7 @@ func (s *deviceStore) lookupDevice(id string) (pairedDevice, ed25519.PublicKey, 
 		if err != nil {
 			return err
 		}
-		if _, ok := revoked[id]; ok {
+		if revokedAt, ok := revoked[id]; ok && revocationBlocksPairing(revokedAt, d.PairedAt) {
 			found = false
 			return nil
 		}

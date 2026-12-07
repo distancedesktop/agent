@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type zero64Reader struct{}
@@ -320,7 +321,16 @@ func TestRevocationMarkerBlocksStoredPairingUntilRepaired(t *testing.T) {
 	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
 		t.Fatal(err)
 	} else if !ok {
-		t.Fatal("successful re-pair did not clear the revocation marker")
+		t.Fatal("successful re-pair did not restore the device")
+	}
+	oldMarker := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	if err := writeRevokedDevices(dir, map[string]string{device.DeviceID: oldMarker}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if !ok {
+		t.Fatal("stale revocation marker blocked a newer re-pair")
 	}
 }
 

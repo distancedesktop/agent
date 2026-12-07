@@ -54,8 +54,24 @@ func markDeviceRevoked(dir, deviceID string) error {
 	if err != nil {
 		return err
 	}
-	revoked[deviceID] = time.Now().UTC().Format(time.RFC3339)
+	revoked[deviceID] = time.Now().UTC().Format(time.RFC3339Nano)
 	return writeRevokedDevices(dir, revoked)
+}
+
+// revocationBlocksPairing reports whether a revocation recorded at revokedAt
+// applies to a pairing recorded at pairedAt. A re-pair after the revocation is
+// a new pairing and remains valid even if cleanup of the old marker fails.
+// Malformed timestamps are fail-closed while a marker exists.
+func revocationBlocksPairing(revokedAt, pairedAt string) bool {
+	revokedTime, err := time.Parse(time.RFC3339Nano, revokedAt)
+	if err != nil {
+		return true
+	}
+	pairedTime, err := time.Parse(time.RFC3339Nano, pairedAt)
+	if err != nil {
+		return true
+	}
+	return !pairedTime.After(revokedTime)
 }
 
 func clearDeviceRevoked(dir, deviceID string) error {
