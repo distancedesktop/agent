@@ -62,7 +62,9 @@ func (w *pairingAuditWatcher) pollRevocations() {
 		return
 	}
 	current := map[string]struct{}{}
+	currentDevices := map[string]struct{}{}
 	for deviceID, revokedAt := range revoked {
+		currentDevices[deviceID] = struct{}{}
 		key := deviceID + "\x00" + revokedAt
 		current[key] = struct{}{}
 		if _, seen := w.seenRevocations[key]; seen {
@@ -78,6 +80,9 @@ func (w *pairingAuditWatcher) pollRevocations() {
 		}
 	}
 	w.seenRevocations = current
+	activeRevocationsMu.Lock()
+	activeRevocations = currentDevices
+	activeRevocationsMu.Unlock()
 }
 
 func startPairingAuditWatcher(dir string, interval time.Duration) func() {

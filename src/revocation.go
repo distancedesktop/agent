@@ -77,8 +77,10 @@ func deviceWasRevoked(dir, deviceID string) bool {
 }
 
 var (
-	deviceSessionsMu sync.Mutex
-	deviceSessions   = map[string]map[*subscriber]struct{}{}
+	deviceSessionsMu    sync.Mutex
+	deviceSessions      = map[string]map[*subscriber]struct{}{}
+	activeRevocationsMu sync.RWMutex
+	activeRevocations   = map[string]struct{}{}
 )
 
 func registerDeviceSession(sub *subscriber) {
@@ -93,6 +95,16 @@ func registerDeviceSession(sub *subscriber) {
 		deviceSessions[sub.deviceID] = subs
 	}
 	subs[sub] = struct{}{}
+	if deviceRevocationActive(sub.deviceID) {
+		_ = sub.sess.CloseWithError(0, "device unpaired")
+	}
+}
+
+func deviceRevocationActive(deviceID string) bool {
+	activeRevocationsMu.RLock()
+	defer activeRevocationsMu.RUnlock()
+	_, ok := activeRevocations[deviceID]
+	return ok
 }
 
 func unregisterDeviceSession(sub *subscriber) {

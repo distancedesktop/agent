@@ -259,7 +259,8 @@ func (s *deviceStore) touchDevice(id string) {
 func (s *deviceStore) removeDevice(id string) (bool, error) {
 	removed := false
 	err := s.withFreshStore(func() error {
-		if _, ok := s.file.Devices[id]; !ok {
+		device, ok := s.file.Devices[id]
+		if !ok {
 			return nil
 		}
 		delete(s.file.Devices, id)
@@ -267,6 +268,8 @@ func (s *deviceStore) removeDevice(id string) (bool, error) {
 			return err
 		}
 		if err := markDeviceRevoked(filepath.Dir(s.path), id); err != nil {
+			s.file.Devices[id] = device
+			_ = s.saveLocked()
 			return err
 		}
 		removed = true

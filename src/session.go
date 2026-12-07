@@ -228,6 +228,8 @@ func sendControlMsg(sub *subscriber, msg any) {
 		log.Printf("send to %s: %s", sub.sess.RemoteAddr(), m["type"])
 	}
 	sub.ctrlMu.Lock()
-	json.NewEncoder(sub.ctrl).Encode(msg)
+	_ = sub.ctrl.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+	_ = json.NewEncoder(sub.ctrl).Encode(msg)
+	_ = sub.ctrl.SetWriteDeadline(time.Time{})
 	sub.ctrlMu.Unlock()
 }

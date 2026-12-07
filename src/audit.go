@@ -22,9 +22,26 @@ var auditLog = func(event string, kv ...any) {
 		b.WriteByte(' ')
 		b.WriteString(sanitizeAuditField(key))
 		b.WriteByte('=')
-		b.WriteString(sanitizeAuditField(fmt.Sprint(kv[i+1])))
+		value := fmt.Sprint(kv[i+1])
+		if key == "device_id" && !validAuditDeviceID(value) {
+			value = "invalid"
+		}
+		b.WriteString(sanitizeAuditField(value))
 	}
 	log.Print(b.String())
+}
+
+func validAuditDeviceID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, r := range id {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func sanitizeAuditField(s string) string {
