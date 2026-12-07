@@ -35,7 +35,7 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 
 	if state != nil {
 		log.Printf("startStream: late-join, attaching to existing stream")
-		videoStream, err := caller.sess.OpenUniStream()
+		videoStream, err := caller.sess.OpenVideoStream()
 		if err != nil {
 			return fmt.Errorf("video stream: %w", err)
 		}
@@ -66,7 +66,7 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 	}
 	log.Printf("backend %s: stream started %dx%d @ %dfps", b.Name(), stream.Width(), stream.Height(), stream.FPS())
 
-	videoStream, err := caller.sess.OpenUniStream()
+	videoStream, err := caller.sess.OpenVideoStream()
 	if err != nil {
 		stream.Close()
 		return fmt.Errorf("video stream: %w", err)
@@ -141,8 +141,7 @@ func publishStream(ctx context.Context, ss *streamState) {
 				}
 				sub.needKey = false
 			}
-			sub.video.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			if err := writeFrame(sub.video, frame); err != nil {
+			if err := sub.video.WriteFrame(frame); err != nil {
 				sub.video.Close()
 				delete(ss.subscribers, sub)
 			}

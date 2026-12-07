@@ -372,7 +372,12 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 	wasRevoked := deviceWasRevoked(s.dir, deviceID)
-	if _, err := s.store.addDevice(clientPub, clientName); err != nil {
+	sessionKey, err := hkdfKey(sharedK, "session")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
+		return
+	}
+	if _, err := s.store.addDeviceWithSessionKey(clientPub, clientName, sessionKey); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
 		return
 	}
@@ -546,6 +551,49 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+func (s *pairingService) sessionKeysForDevice(deviceID string) ([][]byte, bool) {
+	d, _, ok, err := s.store.lookupDevice(deviceID)
+	if err != nil || !ok {
+		return nil, false
+	}
+	encoded := append([]string(nil), d.SessionKeys...)
+	if d.SessionKey != "" && !stringSliceContains(encoded, d.SessionKey) {
+		encoded = append([]string{d.SessionKey}, encoded...)
+	}
+	keys := make([][]byte, 0, len(encoded))
+	seen := map[string]struct{}{}
+	for _, value := range encoded {
+		key, err := b64.DecodeString(value)
+		if err != nil || len(key) != 32 {
+			continue
+		}
+		if _, dup := seen[value]; dup {
+			continue
+		}
+		seen[value] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys, len(keys) > 0
+}
+
+// issueTicket mints a single-use ticket inside an already authenticated
+// channel. It is the same ticket type returned by /auth/v1/response, but does
+// not expose another unauthenticated HTTP round trip just for a transport upgrade.
+func (s *pairingService) issueTicket(deviceID string) (string, error) {
+	if _, _, ok, err := s.store.lookupDevice(deviceID); err != nil || !ok {
+		return "", errors.New("unknown device")
+	}
+	ticket, err := randomB64(32)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	s.cleanupLocked(time.Now())
+	s.tickets[ticket] = authTicket{deviceID: deviceID, expires: time.Now().Add(authTicketLifetime)}
+	s.mu.Unlock()
+	return ticket, nil
+}
+
 // consumeTicket atomically validates and consumes a single-use ticket.
 // The device must still be paired when the ticket is presented; revocation
 // invalidates even unexpired tickets that have not been used yet.
@@ -570,9 +618,18 @@ func (s *pairingService) consumeTicket(ticket string) (string, bool) {
 	return t.deviceID, true
 }
 
-func (s *pairingService) registerRoutes(mux *http.ServeMux) {
+// registerPairingRoutes exposes only the PAKE pairing exchange. It is safe on
+// the plaintext port because the pin-derived PAKE session encrypts the identity
+// exchange and never issues a bearer ticket.
+func (s *pairingService) registerPairingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/pair/v1/start", s.handlePairStart)
 	mux.HandleFunc("/pair/v1/finish", s.handlePairFinish)
+}
+
+// registerRoutes additionally exposes the legacy ticket-issuing device-auth
+// flow. Those routes must stay on HTTPS: their ticket is a bearer credential.
+func (s *pairingService) registerRoutes(mux *http.ServeMux) {
+	s.registerPairingRoutes(mux)
 	mux.HandleFunc("/auth/v1/challenge", s.handleAuthChallenge)
 	mux.HandleFunc("/auth/v1/response", s.handleAuthResponse)
 }

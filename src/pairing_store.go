@@ -25,11 +25,13 @@ func deviceIDForPublicKey(pub ed25519.PublicKey) string {
 }
 
 type pairedDevice struct {
-	DeviceID string `json:"device_id"`
-	Name     string `json:"name"`
-	Pubkey   string `json:"pubkey"`
-	PairedAt string `json:"paired_at"`
-	LastSeen string `json:"last_seen"`
+	DeviceID    string   `json:"device_id"`
+	Name        string   `json:"name"`
+	Pubkey      string   `json:"pubkey"`
+	SessionKey  string   `json:"session_key,omitempty"`
+	SessionKeys []string `json:"session_keys,omitempty"`
+	PairedAt    string   `json:"paired_at"`
+	LastSeen    string   `json:"last_seen"`
 }
 
 type deviceStoreFile struct {
@@ -183,6 +185,15 @@ func (s *deviceStore) deviceID() string {
 	return deviceIDForPublicKey(s.pub)
 }
 
+func stringSliceContains(values []string, needle string) bool {
+	for _, value := range values {
+		if value == needle {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeDeviceName(name string) string {
 	out := []rune{}
 	for _, r := range name {
@@ -196,6 +207,10 @@ func sanitizeDeviceName(name string) string {
 }
 
 func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevice, error) {
+	return s.addDeviceWithSessionKey(pub, name, nil)
+}
+
+func (s *deviceStore) addDeviceWithSessionKey(pub ed25519.PublicKey, name string, sessionKey []byte) (pairedDevice, error) {
 	var d pairedDevice
 	err := s.withFreshStore(func() error {
 		now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -209,6 +224,27 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			Pubkey:   b64.EncodeToString(pub),
 			PairedAt: now,
 			LastSeen: now,
+		}
+		if existing, ok := s.file.Devices[d.DeviceID]; ok {
+			// One browser can pair the same agent through more than one address
+			// (LAN, Tailscale, a changed IP). Those pairing records are distinct on
+			// the client but share this device identity on the agent, so keep every
+			// pairing instance's key instead of invalidating the other address.
+			d.SessionKeys = append([]string(nil), existing.SessionKeys...)
+			if existing.SessionKey != "" && !stringSliceContains(d.SessionKeys, existing.SessionKey) {
+				d.SessionKeys = append([]string{existing.SessionKey}, d.SessionKeys...)
+			}
+		}
+		if len(sessionKey) == 32 {
+			encoded := b64.EncodeToString(sessionKey)
+			if !stringSliceContains(d.SessionKeys, encoded) {
+				d.SessionKeys = append(d.SessionKeys, encoded)
+			}
+		}
+		if len(d.SessionKeys) > 0 {
+			// Keep the original single-key field populated for stores read by the
+			// first WebSocket transport implementation. New code uses SessionKeys.
+			d.SessionKey = d.SessionKeys[0]
 		}
 		// Do not report a pairing successful when the revocation ledger is
 		// unreadable: lookupDevice correctly refuses authentication in that
