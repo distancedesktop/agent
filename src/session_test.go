@@ -121,7 +121,7 @@ func startStopTestAgent(t *testing.T) (string, *stopBackend) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		go handleSession(s, nil)
+		go handleSession(s)
 	})
 	srv := &webtransport.Server{H3: &http3.Server{
 		TLSConfig:  cm.TLSConfig(),

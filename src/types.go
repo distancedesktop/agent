@@ -24,10 +24,11 @@ func (s *stringList) Set(v string) error {
 
 // subscriber wraps one WebTransport session's control + video streams.
 type subscriber struct {
-	sess   *webtransport.Session
-	ctrl   *webtransport.Stream
-	ctrlMu sync.Mutex
-	video  *webtransport.SendStream
+	sess     *webtransport.Session
+	deviceID string
+	ctrl     *webtransport.Stream
+	ctrlMu   sync.Mutex
+	video    *webtransport.SendStream
 	// needKey holds back frames from a late joiner until the next keyframe.
 	// Guarded by streamState.subMu.
 	needKey        bool
@@ -43,16 +44,16 @@ type streamState struct {
 	stopPub     context.CancelFunc
 	streamStart time.Time
 
-	owner      *subscriber
-	geometry   input.Geometry
-	input      *input.Controller
-	inputTried bool
-	inputErr   error
-	inputTryAt time.Time
+	owner          *subscriber
+	geometry       input.Geometry
+	input          *input.Controller
+	inputTried     bool
+	inputErr       error
+	inputTryAt     time.Time
 	inputReconnect bool
-	inputCh    chan input.Event
-	inputCtx   context.Context
-	inputStop  context.CancelFunc
+	inputCh        chan input.Event
+	inputCtx       context.Context
+	inputStop      context.CancelFunc
 }
 
 var (

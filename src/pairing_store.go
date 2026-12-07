@@ -198,7 +198,7 @@ func sanitizeDeviceName(name string) string {
 func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevice, error) {
 	var d pairedDevice
 	err := s.withFreshStore(func() error {
-		now := time.Now().UTC().Format(time.RFC3339)
+		now := time.Now().UTC().Format(time.RFC3339Nano)
 		name = sanitizeDeviceName(name)
 		if name == "" {
 			name = "Unnamed device"
@@ -210,8 +210,20 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			PairedAt: now,
 			LastSeen: now,
 		}
+		// Do not report a pairing successful when the revocation ledger is
+		// unreadable: lookupDevice correctly refuses authentication in that
+		// state, so the new device would otherwise be unusable immediately.
+		if _, err := readRevokedDevices(filepath.Dir(s.path)); err != nil {
+			return err
+		}
 		s.file.Devices[d.DeviceID] = d
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
+		// Revocation markers are timestamped, so this cleanup is best-effort:
+		// even a stale marker cannot make the newly saved pairing inactive.
+		_ = clearDeviceRevoked(filepath.Dir(s.path), d.DeviceID)
+		return nil
 	})
 	return d, err
 }
@@ -224,6 +236,14 @@ func (s *deviceStore) lookupDevice(id string) (pairedDevice, ed25519.PublicKey, 
 		var ok bool
 		d, ok = s.file.Devices[id]
 		if !ok {
+			return nil
+		}
+		revoked, err := readRevokedDevices(filepath.Dir(s.path))
+		if err != nil {
+			return err
+		}
+		if revokedAt, ok := revoked[id]; ok && revocationBlocksPairing(revokedAt, d.PairedAt) {
+			found = false
 			return nil
 		}
 		pubBytes, err := b64.DecodeString(d.Pubkey)
@@ -254,8 +274,16 @@ func (s *deviceStore) touchDevice(id string) {
 func (s *deviceStore) removeDevice(id string) (bool, error) {
 	removed := false
 	err := s.withFreshStore(func() error {
-		if _, ok := s.file.Devices[id]; !ok {
+		_, ok := s.file.Devices[id]
+		if !ok {
 			return nil
+		}
+		// Mark first: a marker-write failure happens before the pairing is
+		// committed as removed, so the CLI error is retryable. If the later
+		// device-store write fails, the marker is fail-closed and a retry can
+		// still complete the removal.
+		if err := markDeviceRevoked(filepath.Dir(s.path), id); err != nil {
+			return err
 		}
 		delete(s.file.Devices, id)
 		if err := s.saveLocked(); err != nil {

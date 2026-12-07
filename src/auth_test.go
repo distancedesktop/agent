@@ -2,19 +2,18 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -25,7 +24,7 @@ import (
 	"distancedesktop/agent/src/backend"
 )
 
-const testToken = "test-viewer-token-0123456789"
+const testTicket = "test-auth-ticket-0123456789"
 
 // fakeBackend streams a repeating SPS/PPS/IDR access unit until closed.
 type fakeBackend struct{}
@@ -79,17 +78,37 @@ func (s *fakeStream) Close() error {
 }
 
 // startTestAgent serves the real /wt handler on a random UDP port and returns
-// its base URL.
+// its base URL. One valid single-use ticket is pre-issued to a paired device.
 func startTestAgent(t *testing.T) string {
 	t.Helper()
 	activeBackend = fakeBackend{}
-	cm, err := newCertManager(t.TempDir())
+	dir := t.TempDir()
+	cm, err := newCertManager(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := store.addDevice(pub, "wt test client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki := bytes.Repeat([]byte{7}, sha256.Size)
+	certHash := bytes.Repeat([]byte{8}, sha256.Size)
+	pairing := newPairingService(dir, store, func() []byte { return spki }, func() []byte { return certHash })
+	pairing.mu.Lock()
+	pairing.tickets[testTicket] = authTicket{deviceID: device.DeviceID, expires: time.Now().Add(time.Minute)}
+	pairing.mu.Unlock()
+
 	up := &webtransport.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/wt", wtHandler(up, cm, nil, testToken))
+	mux.HandleFunc("/wt", wtHandler(up, pairing))
 	srv := &webtransport.Server{H3: &http3.Server{
 		TLSConfig:  cm.TLSConfig(),
 		QUICConfig: &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
@@ -126,16 +145,17 @@ func TestUnauthenticatedViewerRejected(t *testing.T) {
 		url string
 		hdr http.Header
 	}{
-		"no token":     {base, nil},
-		"wrong token":  {base + "?token=" + url.QueryEscape(testToken+"x"), nil},
-		"empty token":  {base + "?token=", nil},
+		"no ticket":    {base, nil},
+		"wrong ticket": {base + "?ticket=" + url.QueryEscape(testTicket+"x"), nil},
+		"empty ticket": {base + "?ticket=", nil},
 		"wrong bearer": {base, http.Header{"Authorization": {"Bearer nope"}}},
+		"legacy token": {base + "?token=" + url.QueryEscape(testTicket), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rsp, sess, err := dial(t, ctx, tc.url, tc.hdr)
 			if err == nil {
 				sess.CloseWithError(0, "")
-				t.Fatal("upgrade succeeded without a valid token")
+				t.Fatal("upgrade succeeded without a valid authentication ticket")
 			}
 			if rsp == nil || rsp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("want 401, got rsp=%v err=%v", rsp, err)
@@ -148,18 +168,18 @@ func TestUnauthenticatedViewerRejected(t *testing.T) {
 }
 
 func TestAuthenticatedViewerStreams(t *testing.T) {
-	base := startTestAgent(t)
-	for name, tc := range map[string]struct {
-		url string
-		hdr http.Header
-	}{
-		"query token":  {base + "?token=" + url.QueryEscape(testToken), nil},
-		"bearer token": {base, http.Header{"Authorization": {"Bearer " + testToken}}},
-	} {
+	for name := range map[string]struct{}{"query ticket": {}, "bearer ticket": {}} {
 		t.Run(name, func(t *testing.T) {
+			base := startTestAgent(t)
+			tcURL := base + "?ticket=" + url.QueryEscape(testTicket)
+			var hdr http.Header
+			if name == "bearer ticket" {
+				tcURL = base
+				hdr = http.Header{"Authorization": {"Bearer " + testTicket}}
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			rsp, sess, err := dial(t, ctx, tc.url, tc.hdr)
+			rsp, sess, err := dial(t, ctx, tcURL, hdr)
 			if err != nil {
 				t.Fatalf("dial: rsp=%v err=%v", rsp, err)
 			}
@@ -192,68 +212,22 @@ func TestAuthenticatedViewerStreams(t *testing.T) {
 				t.Fatal(err)
 			}
 			video.SetReadDeadline(deadline)
-			var hdr [13]byte
-			if _, err := io.ReadFull(video, hdr[:]); err != nil {
+			var recordHdr [13]byte
+			if _, err := io.ReadFull(video, recordHdr[:]); err != nil {
 				t.Fatalf("read video record: %v", err)
 			}
-			n := binary.BigEndian.Uint32(hdr[9:])
+			n := binary.BigEndian.Uint32(recordHdr[9:])
 			payload := make([]byte, n)
 			if _, err := io.ReadFull(video, payload); err != nil {
 				t.Fatalf("read video payload: %v", err)
 			}
-			if hdr[0]&1 == 0 || !keyframe(payload) {
-				t.Fatalf("expected a keyframe record, got flags=%#x payload=%x", hdr[0], payload)
+			if recordHdr[0]&1 == 0 || !keyframe(payload) {
+				t.Fatalf("expected a keyframe record, got flags=%#x payload=%x", recordHdr[0], payload)
 			}
 
 			stateMu.Lock()
 			teardown()
 			stateMu.Unlock()
 		})
-	}
-}
-
-func TestLoadOrCreateToken(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "viewer-token")
-	tok, err := loadOrCreateToken(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tok) < minTokenLen {
-		t.Fatalf("generated token too short: %q", tok)
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
-		t.Fatalf("token file mode %v, want 0600", fi.Mode().Perm())
-	}
-	again, err := loadOrCreateToken(path)
-	if err != nil || again != tok {
-		t.Fatalf("reload: got %q, %v; want %q", again, err, tok)
-	}
-
-	short := filepath.Join(t.TempDir(), "short")
-	os.WriteFile(short, []byte("abc\n"), 0o600)
-	if _, err := loadOrCreateToken(short); err == nil {
-		t.Fatal("accepted a too-short token")
-	}
-
-	{
-		loose := filepath.Join(t.TempDir(), "loose")
-		os.WriteFile(loose, []byte("0123456789abcdef0123\n"), 0o644)
-		os.Chmod(loose, 0o644)
-		if runtime.GOOS == "windows" {
-			// Mode bits do nothing here; grant Everyone read through the ACL.
-			if out, err := exec.Command("icacls", loose, "/grant", "*S-1-1-0:R").CombinedOutput(); err != nil {
-				t.Fatalf("icacls: %v: %s", err, out)
-			}
-		}
-		if _, err := loadOrCreateToken(loose); err == nil {
-			t.Fatal("accepted a group/world-readable token file")
-		}
-	}
-	if _, err := loadOrCreateToken(t.TempDir()); err == nil || errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("directory as token file: got %v", err)
 	}
 }

@@ -1,8 +1,9 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
-import { bytesToNumberLE, concatBytes, hexToBytes } from '@noble/curves/utils.js'
+import { bytesToNumberLE, concatBytes } from '@noble/curves/utils.js'
 import { sha256, sha512 } from '@noble/hashes/sha2.js'
 import { hkdf } from '@noble/hashes/hkdf.js'
 import { hmac } from '@noble/hashes/hmac.js'
+import type { Display } from './types'
 
 function bytesToHex(b: Uint8Array): string {
   let out = ''
@@ -259,8 +260,8 @@ export async function pairWithAgent(apiBase: string, code: string, clientName: s
   return record
 }
 
-function authMessage(nonce: Uint8Array, spkiHash: Uint8Array, certHash: Uint8Array): Uint8Array {
-  return concatBytes(enc.encode('distance-auth-v1'), nonce, spkiHash, certHash)
+function authMessage(nonce: Uint8Array): Uint8Array {
+  return concatBytes(enc.encode('distance-auth-v1'), nonce)
 }
 
 async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fingerprint: string; wtPort: number; record: PairingRecord }> {
@@ -268,8 +269,6 @@ async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fing
   if (!record) throw new Error('Pair this browser first')
   if (!Number.isInteger(info.wt_port) || info.wt_port! <= 0 || info.wt_port! > 65535) throw new Error('Agent did not provide a WebTransport port')
   const wtPort = info.wt_port!
-  const spki = hexToBytes(record.spkiHashHex)
-  const certHash = hexToBytes(record.fingerprint)
   const challenge = await postJSON<{ nonce: string; agent_sig: string }>(apiBase, '/auth/v1/challenge', {
     device_id: record.deviceId
   })
@@ -280,17 +279,47 @@ async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fing
     { name: 'Ed25519' } as any,
     verifyKey,
     b64decode(challenge.agent_sig) as BufferSource,
-    authMessage(nonce, spki, certHash) as BufferSource
+    authMessage(nonce) as BufferSource
   )
   if (!valid) throw new Error('Agent identity verification failed')
   const sig = new Uint8Array(
-    await crypto.subtle.sign({ name: 'Ed25519' } as any, identity.keyPair.privateKey, authMessage(nonce, spki, certHash) as BufferSource)
+    await crypto.subtle.sign({ name: 'Ed25519' } as any, identity.keyPair.privateKey, authMessage(nonce) as BufferSource)
   )
-  const out = await postJSON<{ ticket: string }>(apiBase, '/auth/v1/response', {
+  const out = await postJSON<{ ticket: string; spki_hash: string; cert_hash: string }>(apiBase, '/auth/v1/response', {
     device_id: record.deviceId,
     sig: b64encode(sig)
   })
-  return { ticket: out.ticket, fingerprint: record.fingerprint, wtPort, record }
+  if (!/^[0-9a-f]{64}$/i.test(out.cert_hash)) throw new Error('Agent returned a malformed certificate hash')
+  const currentRecord: PairingRecord = { ...record, spkiHashHex: out.spki_hash, fingerprint: out.cert_hash }
+  const latest = await loadPairingRecord(apiBase)
+  if (!latest || latest.deviceId !== record.deviceId) throw new Error('Pairing was forgotten')
+  await idbPut(recordKey(apiBase), currentRecord)
+  return { ticket: out.ticket, fingerprint: out.cert_hash, wtPort, record: currentRecord }
+}
+
+export async function updatePairingFingerprint(apiBase: string, fingerprint: string): Promise<void> {
+  if (!/^[0-9a-f]{64}$/i.test(fingerprint)) return
+  const record = await loadPairingRecord(apiBase)
+  if (!record) return
+  await idbPut(recordKey(apiBase), { ...record, fingerprint })
+}
+
+function lastDisplayKey(apiBase: string): string {
+  return `last-display:${apiBase}`
+}
+
+export async function saveLastDisplay(apiBase: string, displayID: number): Promise<void> {
+  await idbPut(lastDisplayKey(apiBase), displayID)
+}
+
+export async function loadLastDisplay(apiBase: string): Promise<number | undefined> {
+  const value = await idbGet<number>(lastDisplayKey(apiBase))
+  return Number.isInteger(value) ? value : undefined
+}
+
+export function chooseReconnectDisplay(displays: Display[], lastDisplayID: number | undefined): number | undefined {
+  if (lastDisplayID === undefined) return undefined
+  return displays.some((d) => d.id === lastDisplayID) ? lastDisplayID : undefined
 }
 
 export async function authenticate(apiBase: string): Promise<{ ticket: string; fingerprint: string; wtPort: number; record: PairingRecord }> {

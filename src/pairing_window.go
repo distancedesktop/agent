@@ -79,25 +79,26 @@ func loadPairingWindow(dir string) (*pairingWindowFile, error) {
 	return &w, nil
 }
 
-func recordPairingAttempt(dir string) {
+func recordPairingAttempt(dir string) int {
 	path := pairingWindowPath(dir)
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return 0
 	}
 	var w pairingWindowFile
 	if json.Unmarshal(b, &w) != nil {
-		return
+		return 0
 	}
 	w.Attempts++
 	data, err := json.MarshalIndent(w, "", "  ")
 	if err != nil {
-		return
+		return 0
 	}
 	_ = writePrivateFile(path, append(data, '\n'))
 	if w.Attempts >= pairingMaxAttempts {
 		_ = os.Remove(path)
 	}
+	return w.Attempts
 }
 
 func closePairingWindow(dir string) {

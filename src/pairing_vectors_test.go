@@ -111,7 +111,7 @@ func computePairingVector(t *testing.T) pairingVectorFile {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authMessage := authSignMessage(authNonce, spki, certHash)
+	authMessage := authSignMessage(authNonce)
 	agentAuthSig := ed25519.Sign(agentPriv, authMessage)
 	clientAuthSig := ed25519.Sign(clientPriv, authMessage)
 

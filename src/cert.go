@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,13 +9,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log"
 	"math/big"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -47,7 +51,99 @@ func configDir() string {
 	return filepath.Join(home, ".config", "distancedesktop")
 }
 
+var tailscaleStatusJSON = func() ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "tailscale", "status", "--json").Output()
+}
+
+type tailscaleStatus struct {
+	Self struct {
+		DNSName  string `json:"DNSName"`
+		HostName string `json:"HostName"`
+	} `json:"Self"`
+	MagicDNSSuffix string `json:"MagicDNSSuffix"`
+}
+
+func tailscaleMagicDNSName() string {
+	raw, err := tailscaleStatusJSON()
+	if err != nil {
+		return ""
+	}
+	var status tailscaleStatus
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return ""
+	}
+	name := strings.TrimSuffix(strings.TrimSpace(status.Self.DNSName), ".")
+	if name == "" && status.Self.HostName != "" && status.MagicDNSSuffix != "" {
+		name = status.Self.HostName + "." + strings.TrimSuffix(status.MagicDNSSuffix, ".")
+	}
+	if validDNSName(name) {
+		return strings.ToLower(name)
+	}
+	return ""
+}
+
+func validDNSName(name string) bool {
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func certificateDNSNames() []string {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "localhost"
+	}
+	names := []string{hostname, "localhost"}
+	if magicDNS := tailscaleMagicDNSName(); magicDNS != "" {
+		names = append(names, magicDNS)
+	}
+	seen := map[string]bool{}
+	out := names[:0]
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func certHasDNSName(entry certEntry, want string) bool {
+	if len(entry.Cert.Certificate) == 0 {
+		return false
+	}
+	cert, err := x509.ParseCertificate(entry.Cert.Certificate[0])
+	if err != nil {
+		return false
+	}
+	for _, name := range cert.DNSNames {
+		if strings.EqualFold(name, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func newCertManager(dir string) (*certManager, error) {
+	return newCertManagerMode(dir, true)
+}
+
+func newCertManagerMode(dir string, rotateForMagicDNS bool) (*certManager, error) {
 	cm := &certManager{dir: dir}
 	os.MkdirAll(dir, 0700)
 
@@ -75,6 +171,13 @@ func newCertManager(dir string) (*certManager, error) {
 		cm.entries = append(cm.entries, entry)
 	}
 
+	if magicDNS := tailscaleMagicDNSName(); rotateForMagicDNS && magicDNS != "" && !certHasDNSName(cm.entries[0], magicDNS) {
+		log.Printf("active cert is missing tailnet MagicDNS SAN %q; rotating", magicDNS)
+		if _, err := cm.Rotate(); err != nil {
+			return nil, fmt.Errorf("rotate cert for MagicDNS SAN: %w", err)
+		}
+	}
+
 	log.Printf("loaded %d cert(s), active fingerprint: %s", len(cm.entries), cm.FingerprintHex())
 	for i, e := range cm.entries {
 		cert, _ := x509.ParseCertificate(e.Cert.Certificate[0])
@@ -87,6 +190,14 @@ func newCertManager(dir string) (*certManager, error) {
 }
 
 func loadCert(certPath, keyPath string) (certEntry, error) {
+	// Older agents wrote this key with the OS-default mode. Repair it when
+	// loading rather than waiting up to a certificate lifetime for rotation.
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		return certEntry{}, fmt.Errorf("repair key permissions: %w", err)
+	}
+	if err := restrictTokenFile(keyPath); err != nil {
+		return certEntry{}, fmt.Errorf("repair key permissions: %w", err)
+	}
 	certPEM, err := os.ReadFile(certPath)
 	if err != nil {
 		return certEntry{}, err
@@ -154,11 +265,6 @@ func (cm *certManager) FingerprintHex() string {
 }
 
 func (cm *certManager) Rotate() ([]byte, error) {
-	entry, err := cm.generate()
-	if err != nil {
-		return nil, err
-	}
-
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
@@ -168,8 +274,19 @@ func (cm *certManager) Rotate() ([]byte, error) {
 	prevKeyPath := filepath.Join(cm.dir, "ec-key.previous.pem")
 
 	if len(cm.entries) > 0 {
-		os.Rename(certPath, prevCertPath)
-		os.Rename(keyPath, prevKeyPath)
+		_ = os.Remove(prevCertPath)
+		_ = os.Remove(prevKeyPath)
+		_ = os.Rename(certPath, prevCertPath)
+		_ = os.Rename(keyPath, prevKeyPath)
+	}
+
+	entry, err := cm.generate()
+	if err != nil {
+		if len(cm.entries) > 0 {
+			_ = os.Rename(prevCertPath, certPath)
+			_ = os.Rename(prevKeyPath, keyPath)
+		}
+		return nil, err
 	}
 
 	cm.entries = append([]certEntry{entry}, cm.entries...)
@@ -195,11 +312,6 @@ func (cm *certManager) generate() (certEntry, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return certEntry{}, fmt.Errorf("ecdsa key: %w", err)
-	}
-
-	hostname, _ := os.Hostname()
-	if hostname == "" {
-		hostname = "localhost"
 	}
 
 	ips := []net.IP{{127, 0, 0, 1}, net.ParseIP("::1")}
@@ -230,7 +342,7 @@ func (cm *certManager) generate() (certEntry, error) {
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		DNSNames:              []string{hostname, "localhost"},
+		DNSNames:              certificateDNSNames(),
 		IPAddresses:           ips,
 	}
 
@@ -249,23 +361,19 @@ func (cm *certManager) generate() (certEntry, error) {
 	certPath := filepath.Join(cm.dir, "ec-cert.pem")
 	keyPath := filepath.Join(cm.dir, "ec-key.pem")
 
-	certOut, err := os.Create(certPath)
-	if err != nil {
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
 		return certEntry{}, fmt.Errorf("write cert: %w", err)
 	}
-	pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: der})
-	certOut.Close()
 
 	keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return certEntry{}, fmt.Errorf("marshal key: %w", err)
 	}
-	keyOut, err := os.Create(keyPath)
-	if err != nil {
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
+	if err := writePrivateFile(keyPath, keyPEM); err != nil {
 		return certEntry{}, fmt.Errorf("write key: %w", err)
 	}
-	pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
-	keyOut.Close()
 
 	log.Printf("generated ECDSA P-256 cert valid until %s", tmpl.NotAfter.Format(time.RFC3339))
 

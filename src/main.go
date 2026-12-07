@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -105,15 +104,14 @@ func requestTicket(r *http.Request) string {
 	return ""
 }
 
-// wtHandler upgrades /wt requests carrying a single-use authentication
-// ticket. Legacy shared-token acceptance is explicit and disabled by default.
-func wtHandler(up *webtransport.Upgrader, cm *certManager, auth *pairingService, legacyToken string) http.HandlerFunc {
+// wtHandler upgrades /wt requests carrying a single-use authentication ticket.
+func wtHandler(up *webtransport.Upgrader, auth *pairingService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		remote := r.RemoteAddr
 		log.Printf("WT upgrade request from %s", remote)
-		allowed := auth != nil && auth.consumeTicket(requestTicket(r))
-		if !allowed && legacyToken != "" {
-			allowed = authorized(r, legacyToken)
+		deviceID, allowed := "", false
+		if auth != nil {
+			deviceID, allowed = auth.consumeTicket(requestTicket(r))
 		}
 		if !allowed {
 			log.Printf("WT upgrade rejected from %s: missing or invalid authentication ticket", remote)
@@ -128,7 +126,7 @@ func wtHandler(up *webtransport.Upgrader, cm *certManager, auth *pairingService,
 			return
 		}
 		log.Printf("WT upgrade succeeded from %s", remote)
-		go handleSession(s, cm)
+		go handleSessionForDevice(s, deviceID)
 	}
 }
 
@@ -161,6 +159,7 @@ func main() {
 
 	addr := flag.String("addr", ":52020", "WebTransport listen address (UDP)")
 	webAddr := flag.String("web", ":52022", "Web UI listen address (TCP)")
+	httpAddr := flag.String("http", ":52021", "plaintext fingerprint endpoint listen address (TCP; empty disables)")
 	fingerprintOnly := flag.Bool("fingerprint", false, "print the SHA-256 fingerprint and exit")
 	customCert := flag.String("cert", "", "TLS certificate path (ECDSA P-256 PEM)")
 	customKey := flag.String("key", "", "TLS private key path (ECDSA P-256 PEM)")
@@ -176,9 +175,6 @@ func main() {
 	flag.StringVar(&inputMode, "input", "on", "host input injection: on|off")
 	var allowOrigins stringList
 	flag.Var(&allowOrigins, "allow-origin", "additional allowed browser Origin for WebTransport upgrades (repeatable, e.g. https://distance.example.com); \"*\" allows any")
-	tokenFile := flag.String("token-file", "", "legacy viewer token file; generated on first run (default <config dir>/viewer-token)")
-	printToken := flag.Bool("print-token", false, "print the legacy viewer token and exit")
-	legacyTokenAuth := flag.Bool("legacy-token", false, "also accept the legacy shared viewer token for /wt (disabled by default)")
 	configDirOverride := flag.String("config-dir", "", "agent config directory (default ~/.config/distancedesktop)")
 	flag.Parse()
 	cfgDir := chosenConfigDir(*configDirOverride)
@@ -186,22 +182,6 @@ func main() {
 		log.Fatal("--input must be on or off")
 	}
 	inputEnabled = inputMode == "on"
-
-	readViewerToken := func() string {
-		path := *tokenFile
-		if path == "" {
-			path = filepath.Join(cfgDir, "viewer-token")
-		}
-		token, err := loadOrCreateToken(path)
-		if err != nil {
-			log.Fatalf("viewer token: %v", err)
-		}
-		return token
-	}
-	if *printToken {
-		fmt.Println(readViewerToken())
-		return
-	}
 
 	configureBackends(bopts)
 	sel := selectBackend(*backendName)
@@ -241,7 +221,7 @@ func main() {
 		}
 	} else {
 		var err error
-		cm, err = newCertManager(cfgDir)
+		cm, err = newCertManagerMode(cfgDir, !*fingerprintOnly)
 		if err != nil {
 			log.Fatalf("cert manager: %v", err)
 		}
@@ -259,11 +239,13 @@ func main() {
 		log.Fatalf("device store: %v", err)
 	}
 	pairing := newPairingService(cfgDir, devices, spkiHash, certHash)
-
-	viewerToken := ""
-	if *legacyTokenAuth {
-		viewerToken = readViewerToken()
+	deviceSessionValidator = func(deviceID string) bool {
+		_, _, ok, err := devices.lookupDevice(deviceID)
+		return err == nil && ok
 	}
+	stopAuditWatcher := startPairingAuditWatcher(cfgDir, 250*time.Millisecond, devices)
+	defer stopAuditWatcher()
+
 	wtUpgrader := &webtransport.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
 			origin := r.Header.Get("Origin")
@@ -313,7 +295,7 @@ func main() {
 	wtMux := http.NewServeMux()
 
 	pairing.registerRoutes(wtMux)
-	wtMux.HandleFunc("/wt", wtHandler(wtUpgrader, cm, pairing, viewerToken))
+	wtMux.HandleFunc("/wt", wtHandler(wtUpgrader, pairing))
 
 	wtServer.H3.Handler = wtMux
 
@@ -340,6 +322,9 @@ func main() {
 		}
 	}()
 
+	if *httpAddr != "" {
+		go startFingerprintHTTP(*httpAddr, certHash)
+	}
 	if cm != nil {
 		go certRotationLoop(cm)
 		go startWebUI(*webAddr, cm, pairing, boundWTPort)

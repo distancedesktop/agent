@@ -1,10 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -22,6 +24,44 @@ var webDistFS embed.FS
 //
 // HTTPS (not plaintext HTTP) is required so the page is a secure context and
 // can open a WebTransport connection with a pinned self-signed certificate.
+
+// fingerprintHTTPHandler serves only the current certificate fingerprint as
+// plaintext. It is intentionally unauthenticated: the fingerprint is a
+// WebTransport connection parameter, not an authentication secret, and clients
+// need it after a certificate rotation makes their pinned TLS check fail.
+func fingerprintHTTPHandler(certHash func() []byte) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fingerprint", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		fp := certHash()
+		if len(fp) != sha256.Size {
+			http.Error(w, "fingerprint unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, fmt.Sprintf("%x", fp))
+	})
+	return mux
+}
+
+func startFingerprintHTTP(addr string, certHash func() []byte) {
+	srv := &http.Server{
+		Addr:         addr,
+		Handler:      fingerprintHTTPHandler(certHash),
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 5 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	}
+	log.Printf("fingerprint endpoint on http://%s/fingerprint", addr)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Printf("fingerprint endpoint: %v", err)
+	}
+}
+
 func startWebUI(addr string, cm *certManager, pairing *pairingService, wtPort int) {
 	sub, err := fs.Sub(webDistFS, "web/dist")
 	if err != nil {

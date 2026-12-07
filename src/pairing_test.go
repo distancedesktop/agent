@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type zero64Reader struct{}
@@ -292,6 +293,73 @@ func TestDeviceStoreObservesExternalRevocation(t *testing.T) {
 	}
 }
 
+func TestRevocationMarkerBlocksStoredPairingUntilRepaired(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := store.addDevice(pub, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := markDeviceRevoked(dir, device.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		t.Fatal("marked-revoked device could still use its stored pairing")
+	}
+	if _, err := store.addDevice(pub, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if !ok {
+		t.Fatal("successful re-pair did not restore the device")
+	}
+	oldMarker := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	if err := writeRevokedDevices(dir, map[string]string{device.DeviceID: oldMarker}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if !ok {
+		t.Fatal("stale revocation marker blocked a newer re-pair")
+	}
+}
+
+func TestAddDeviceFailsWhenRevocationLedgerIsInvalid(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(revocationLedgerPath(dir), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.addDevice(pub, "laptop")
+	if err == nil {
+		t.Fatal("addDevice succeeded with an invalid revocation ledger")
+	}
+	devices, lookupErr := store.listDevices()
+	if lookupErr != nil {
+		t.Fatal(lookupErr)
+	}
+	if len(devices) != 0 {
+		t.Fatalf("unusable pairing was stored: %+v", devices)
+	}
+}
+
 func TestAuthChallengeStoreErrorIsNotRevocation(t *testing.T) {
 	svc, dir := newTestPairingService(t)
 	srv := startPairingHTTPServer(t, svc)
@@ -451,7 +519,7 @@ func TestDeviceNameTerminalControlsAreSanitized(t *testing.T) {
 	}
 }
 
-func TestAuthResponseRejectedAfterCertificateRotation(t *testing.T) {
+func TestAuthResponseSurvivesCertificateRotation(t *testing.T) {
 	dir := t.TempDir()
 	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
 	if err != nil {
@@ -484,13 +552,19 @@ func TestAuthResponseRejectedAfterCertificateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig := ed25519.Sign(priv, authSignMessage(nonce, oldSPKI, oldCert))
+	sig := ed25519.Sign(priv, authSignMessage(nonce))
 	var out authResponse
-	rsp, _ = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
+	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
 		DeviceID: d.DeviceID,
 		Sig:      b64.EncodeToString(sig),
 	}, &out)
-	if rsp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("response after rotation status %d, want %d", rsp.StatusCode, http.StatusUnauthorized)
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("response after rotation status %d: %s", rsp.StatusCode, raw)
+	}
+	if out.Ticket == "" {
+		t.Fatal("rotated-cert auth did not return a ticket")
+	}
+	if out.SPKIHash != fmt.Sprintf("%x", newSPKI) || out.CertHash != fmt.Sprintf("%x", newCert) {
+		t.Fatalf("auth returned stale certificate hashes: %+v", out)
 	}
 }

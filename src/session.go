@@ -20,10 +20,16 @@ type controlRequest struct {
 	input.Event
 }
 
-func handleSession(wtSess *webtransport.Session, cm *certManager) {
+func handleSession(wtSess *webtransport.Session) {
+	handleSessionForDevice(wtSess, "")
+}
+
+func handleSessionForDevice(wtSess *webtransport.Session, deviceID string) {
 	ctx := wtSess.Context()
 
-	sub := &subscriber{sess: wtSess}
+	sub := &subscriber{sess: wtSess, deviceID: deviceID}
+	registerDeviceSession(sub)
+	defer unregisterDeviceSession(sub)
 
 	remote := wtSess.RemoteAddr()
 	log.Printf("session start from %s", remote)
@@ -52,16 +58,6 @@ func handleSession(wtSess *webtransport.Session, cm *certManager) {
 		stateMu.Unlock()
 		log.Printf("session %s: closed", remote)
 	}()
-
-	if cm != nil {
-		log.Printf("session %s: sending fingerprint", remote)
-		sendControlMsg(sub, map[string]any{
-			"type":        "fingerprint-refresh",
-			"algorithm":   "sha-256",
-			"fingerprint": cm.FingerprintHex(),
-		})
-		log.Printf("session %s: fingerprint sent", remote)
-	}
 
 	if displays, err := listDisplays(); err != nil {
 		log.Printf("session %s: list-displays error: %v", remote, err)
@@ -232,6 +228,8 @@ func sendControlMsg(sub *subscriber, msg any) {
 		log.Printf("send to %s: %s", sub.sess.RemoteAddr(), m["type"])
 	}
 	sub.ctrlMu.Lock()
-	json.NewEncoder(sub.ctrl).Encode(msg)
+	_ = sub.ctrl.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+	_ = json.NewEncoder(sub.ctrl).Encode(msg)
+	_ = sub.ctrl.SetWriteDeadline(time.Time{})
 	sub.ctrlMu.Unlock()
 }

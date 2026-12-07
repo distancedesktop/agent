@@ -57,4 +57,5 @@ export interface ConnectPayload {
   fingerprint: string
   ticket: string
   label?: string
+  apiBase?: string
 }
