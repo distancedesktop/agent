@@ -97,10 +97,13 @@ func wsNonce(counter uint64) []byte {
 }
 
 func (c *wsSecureChannel) writeEncrypted(ctx context.Context, kind byte, payload []byte) error {
+	// The counter order must match the order of websocket messages on the wire.
+	// Hold the mutex through Write: two goroutines can otherwise interleave a
+	// slow video write with a fast control write and send the higher counter first.
 	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	counter := c.sendCounter
 	c.sendCounter++
-	c.writeMu.Unlock()
 
 	plaintext := make([]byte, 0, len(payload)+1)
 	plaintext = append(plaintext, kind)
