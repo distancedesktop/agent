@@ -292,6 +292,38 @@ func TestDeviceStoreObservesExternalRevocation(t *testing.T) {
 	}
 }
 
+func TestRevocationMarkerBlocksStoredPairingUntilRepaired(t *testing.T) {
+	dir := t.TempDir()
+	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := store.addDevice(pub, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := markDeviceRevoked(dir, device.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		t.Fatal("marked-revoked device could still use its stored pairing")
+	}
+	if _, err := store.addDevice(pub, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.lookupDevice(device.DeviceID); err != nil {
+		t.Fatal(err)
+	} else if !ok {
+		t.Fatal("successful re-pair did not clear the revocation marker")
+	}
+}
+
 func TestAuthChallengeStoreErrorIsNotRevocation(t *testing.T) {
 	svc, dir := newTestPairingService(t)
 	srv := startPairingHTTPServer(t, svc)

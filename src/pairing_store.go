@@ -210,13 +210,14 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			PairedAt: now,
 			LastSeen: now,
 		}
-		s.file.Devices[d.DeviceID] = d
-		if err := s.saveLocked(); err != nil {
+		// Clear any earlier revocation marker before committing the re-pair.
+		// If the save then fails, the device simply remains absent; it does not
+		// regain access with the old pairing record.
+		if err := clearDeviceRevoked(filepath.Dir(s.path), d.DeviceID); err != nil {
 			return err
 		}
-		// A successful re-pair restores the device and must clear any
-		// revocation marker left by an earlier unpair.
-		return clearDeviceRevoked(filepath.Dir(s.path), d.DeviceID)
+		s.file.Devices[d.DeviceID] = d
+		return s.saveLocked()
 	})
 	return d, err
 }
@@ -229,6 +230,14 @@ func (s *deviceStore) lookupDevice(id string) (pairedDevice, ed25519.PublicKey, 
 		var ok bool
 		d, ok = s.file.Devices[id]
 		if !ok {
+			return nil
+		}
+		revoked, err := readRevokedDevices(filepath.Dir(s.path))
+		if err != nil {
+			return err
+		}
+		if _, ok := revoked[id]; ok {
+			found = false
 			return nil
 		}
 		pubBytes, err := b64.DecodeString(d.Pubkey)
