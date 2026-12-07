@@ -20,16 +20,19 @@ var webDistFS embed.FS
 
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Pairing and auth are cryptographic protocols and no endpoint here uses
-		// cookies, so cross-origin browser clients do not increase the ambient
-		// authority of these APIs. Plain HTTP is needed for the self-signed-agent
-		// fallback path, where HTTPS browser certificate trust is impossible.
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "content-type, authorization")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
+		// Only the PAKE pairing exchange is cross-origin: it is a cryptographic
+		// protocol with no cookies or ambient authority, and the standalone browser
+		// client must reach it from its own origin. Agent metadata such as local
+		// interface addresses remains same-origin rather than being readable by
+		// unrelated websites.
+		if strings.HasPrefix(r.URL.Path, "/pair/v1/") {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "content-type")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
