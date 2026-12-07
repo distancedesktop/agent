@@ -76,6 +76,8 @@ func deviceWasRevoked(dir, deviceID string) bool {
 	return ok
 }
 
+var deviceSessionValidator func(deviceID string) bool
+
 var (
 	deviceSessionsMu    sync.Mutex
 	deviceSessions      = map[string]map[*subscriber]struct{}{}
@@ -95,7 +97,7 @@ func registerDeviceSession(sub *subscriber) {
 		deviceSessions[sub.deviceID] = subs
 	}
 	subs[sub] = struct{}{}
-	if deviceRevocationActive(sub.deviceID) {
+	if deviceSessionValidator != nil && !deviceSessionValidator(sub.deviceID) {
 		_ = sub.sess.CloseWithError(0, "device unpaired")
 	}
 }

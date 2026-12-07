@@ -9,17 +9,24 @@ import (
 
 type pairingAuditWatcher struct {
 	dir             string
+	store           *deviceStore
 	windowID        string
 	seenRevocations map[string]struct{}
+	seenMissing     map[string]struct{}
 }
 
-func newPairingAuditWatcher(dir string) *pairingAuditWatcher {
-	return &pairingAuditWatcher{dir: dir, seenRevocations: map[string]struct{}{}}
+func newPairingAuditWatcher(dir string, stores ...*deviceStore) *pairingAuditWatcher {
+	w := &pairingAuditWatcher{dir: dir, seenRevocations: map[string]struct{}{}, seenMissing: map[string]struct{}{}}
+	if len(stores) > 0 {
+		w.store = stores[0]
+	}
+	return w
 }
 
 func (w *pairingAuditWatcher) poll(now time.Time) {
 	w.pollPairingWindow(now)
 	w.pollRevocations()
+	w.pollMissingSessionDevices()
 }
 
 func (w *pairingAuditWatcher) pollPairingWindow(now time.Time) {
@@ -85,8 +92,38 @@ func (w *pairingAuditWatcher) pollRevocations() {
 	activeRevocationsMu.Unlock()
 }
 
-func startPairingAuditWatcher(dir string, interval time.Duration) func() {
-	watcher := newPairingAuditWatcher(dir)
+// pollMissingSessionDevices is the fail-closed revocation path: even if the
+// revocation marker cannot be written, a device absent from the authoritative
+// store must not keep sessions it opened before unpairing.
+func (w *pairingAuditWatcher) pollMissingSessionDevices() {
+	if w.store == nil {
+		return
+	}
+	deviceSessionsMu.Lock()
+	ids := make([]string, 0, len(deviceSessions))
+	for id := range deviceSessions {
+		ids = append(ids, id)
+	}
+	deviceSessionsMu.Unlock()
+	for _, id := range ids {
+		_, _, ok, err := w.store.lookupDevice(id)
+		if err == nil && ok {
+			delete(w.seenMissing, id)
+			continue
+		}
+		if _, seen := w.seenMissing[id]; !seen {
+			auditLog("device_unpaired", "device_id", id)
+			w.seenMissing[id] = struct{}{}
+		}
+		enforceDeviceRevocation(id)
+		activeRevocationsMu.Lock()
+		activeRevocations[id] = struct{}{}
+		activeRevocationsMu.Unlock()
+	}
+}
+
+func startPairingAuditWatcher(dir string, interval time.Duration, stores ...*deviceStore) func() {
+	watcher := newPairingAuditWatcher(dir, stores...)
 	stop := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(interval)

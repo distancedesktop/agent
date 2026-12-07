@@ -239,7 +239,11 @@ func main() {
 		log.Fatalf("device store: %v", err)
 	}
 	pairing := newPairingService(cfgDir, devices, spkiHash, certHash)
-	stopAuditWatcher := startPairingAuditWatcher(cfgDir, 250*time.Millisecond)
+	deviceSessionValidator = func(deviceID string) bool {
+		_, _, ok, err := devices.lookupDevice(deviceID)
+		return err == nil && ok
+	}
+	stopAuditWatcher := startPairingAuditWatcher(cfgDir, 250*time.Millisecond, devices)
 	defer stopAuditWatcher()
 
 	wtUpgrader := &webtransport.Upgrader{
