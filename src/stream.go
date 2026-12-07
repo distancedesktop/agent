@@ -39,15 +39,16 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 		if err != nil {
 			return fmt.Errorf("video stream: %w", err)
 		}
-		caller.video = videoStream
 		state.subMu.Lock()
+		caller.video = videoStream
 		caller.needKey = true
 		state.subscribers[caller] = struct{}{}
+		subscriberCount := len(state.subscribers)
 		state.subMu.Unlock()
 		if kr, ok := state.stream.(backend.KeyframeRequester); ok {
 			kr.RequestKeyframe()
 		}
-		log.Printf("startStream: late-join complete, now %d subscriber(s)", len(state.subscribers))
+		log.Printf("startStream: late-join complete, now %d subscriber(s)", subscriberCount)
 		return nil
 	}
 

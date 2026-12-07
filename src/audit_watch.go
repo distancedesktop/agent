@@ -1,0 +1,100 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"time"
+)
+
+type pairingAuditWatcher struct {
+	dir             string
+	windowID        string
+	seenRevocations map[string]struct{}
+}
+
+func newPairingAuditWatcher(dir string) *pairingAuditWatcher {
+	return &pairingAuditWatcher{dir: dir, seenRevocations: map[string]struct{}{}}
+}
+
+func (w *pairingAuditWatcher) poll(now time.Time) {
+	w.pollPairingWindow(now)
+	w.pollRevocations()
+}
+
+func (w *pairingAuditWatcher) pollPairingWindow(now time.Time) {
+	path := pairingWindowPath(w.dir)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			w.windowID = ""
+		}
+		return
+	}
+	var window pairingWindowFile
+	if err := json.Unmarshal(b, &window); err != nil {
+		w.windowID = ""
+		return
+	}
+	if window.ID == "" {
+		return
+	}
+	if window.ID != w.windowID {
+		auditLog("pairing_window_open", "expires_at", time.Unix(window.ExpiresAt, 0).UTC().Format(time.RFC3339))
+		w.windowID = window.ID
+	}
+	if now.Unix() >= window.ExpiresAt {
+		_ = os.Remove(path)
+		auditLog("pairing_window_expired")
+		w.windowID = ""
+		return
+	}
+	if window.Attempts >= pairingMaxAttempts {
+		_ = os.Remove(path)
+		auditLog("pairing_window_closed", "reason", "attempt_limit")
+		w.windowID = ""
+	}
+}
+
+func (w *pairingAuditWatcher) pollRevocations() {
+	revoked, err := readRevokedDevices(w.dir)
+	if err != nil {
+		return
+	}
+	current := map[string]struct{}{}
+	for deviceID, revokedAt := range revoked {
+		key := deviceID + "\x00" + revokedAt
+		current[key] = struct{}{}
+		if _, seen := w.seenRevocations[key]; seen {
+			continue
+		}
+		auditLog("device_unpaired", "device_id", deviceID)
+		sessions, streams := enforceDeviceRevocation(deviceID)
+		if sessions > 0 {
+			auditLog("device_sessions_closed", "device_id", deviceID, "count", sessions)
+		}
+		if streams > 0 {
+			auditLog("device_streams_ended", "device_id", deviceID, "count", streams)
+		}
+	}
+	w.seenRevocations = current
+}
+
+func startPairingAuditWatcher(dir string, interval time.Duration) func() {
+	watcher := newPairingAuditWatcher(dir)
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		watcher.poll(time.Now())
+		for {
+			select {
+			case <-ticker.C:
+				watcher.poll(time.Now())
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return func() { close(stop) }
+}

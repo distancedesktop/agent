@@ -17,6 +17,7 @@ Spawns captured, forwards its encoded access units over WebTransport/QUIC.
 | Port | Transport | Purpose |
 |------|-----------|---------|
 | 52020 | UDP | WebTransport — `/wt` for JSON control + uni-stream media (QUIC over UDP) |
+| 52021 | TCP | Plaintext `GET /fingerprint` endpoint (the fingerprint is not an authentication secret) |
 | 52022 | TCP | Web UI (HTTPS, fingerprint display) |
 
 ### Protocol
@@ -33,7 +34,7 @@ JSON control messages (bidirectional stream):
 {"type":"start","display_id":0,"fps":60} → {"type":"started","width":1920,"height":1080,"codec":"h264"}
 {"type":"stop"} → {"type":"stopped"}
 {"type":"stream-ended"}  // sent to the other subscribers when the owner stops or leaves
-{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}  // sent on connect + cert rotation
+{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}  // sent on cert rotation
 ```
 
 Video uni-stream records use one record per access unit:
@@ -50,9 +51,8 @@ record before decoding it.
 
 `start` also accepts optional `codec` and `bitrate`.
 
-On connect the agent pushes `fingerprint-refresh` (only when it manages its own
-cert) followed by an **unsolicited `displays`**, before the client asks for
-anything. Clients must tolerate `displays` arriving unprompted.
+On connect the agent pushes an **unsolicited `displays`** before the client asks
+for anything. Clients must tolerate `displays` arriving unprompted.
 
 Unrecognized message types are answered with
 `{"type":"error","message":"unknown type: <t>"}`. There is no `ping` handler.
@@ -102,13 +102,15 @@ protocol, which replaces the shared viewer token:
 - `POST /pair/v1/start` and `/pair/v1/finish` run SPAKE2 over edwards25519 and
   exchange Ed25519 device identity keys in AES-256-GCM sealed boxes.
 - `POST /auth/v1/challenge` and `/auth/v1/response` authenticate a stored
-  device key and return a 60-second single-use ticket.
+  device key with a nonce signature and return a 60-second single-use ticket
+  plus the agent's current SPKI and certificate hashes. Clients use those
+  current hashes for WebTransport, so certificate rotation does not require
+  re-pairing.
 - `distance-agent devices` lists paired devices; `distance-agent unpair
   <device_id>` revokes one. Identity and device state live in `<config
   dir>/devices.json` (mode 0600).
 - The endpoints are served on the TCP web UI (`:52022`) and the HTTP/3
   WebTransport listener. The browser viewer uses the TCP endpoints.
-- The legacy shared token is accepted only with `--legacy-token`.
 
 ### Origin checks
 
@@ -151,6 +153,7 @@ Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digi
 |------|---------|
 | `--addr :52020` | WebTransport listen address (UDP) |
 | `--web :52022` | Web UI listen address (TCP) |
+| `--http :52021` | Plaintext fingerprint endpoint listen address (TCP; empty disables) |
 | `--fingerprint` | Print SHA-256 fingerprint and exit |
 | `--cert cert.pem` | Custom TLS certificate (ECDSA P-256 PEM) |
 | `--key key.pem` | Custom TLS private key (ECDSA P-256 PEM) |
@@ -160,9 +163,6 @@ Embedded HTML at `https://<server>:52022/` for pairing a browser with the 6-digi
 | `--vnc "addr=host:5901"` | VNC server address |
 | `--rdp "addr=host:3389"` | RDP server address |
 | `--allow-origin <origin>` | Additional allowed browser `Origin` for WT upgrades (repeatable; `*` allows any). Needed when the viewer is hosted somewhere other than the agent's own `:52022`, e.g. behind a reverse proxy. |
-| `--token-file <path>` | Legacy viewer token file; generated on first run (default `<config dir>/viewer-token`) |
-| `--print-token` | Print the legacy viewer token and exit |
-| `--legacy-token` | Also accept the legacy shared viewer token for `/wt` (disabled by default) |
 | `--config-dir <path>` | Agent config directory containing identity, devices, pairing window and certs |
 | `--dry-run` | List displays via the selected backend and exit |
 
@@ -217,14 +217,16 @@ and the next input event builds a fresh injector once the server is back.
 1. Cert rotation goroutine detects < 7 days remaining
 2. Generates new ECDSA P-256 cert, saves to disk
 3. Sends `{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}` to all connected subs
-4. Client caches additional fingerprint
-5. On next connection, includes both old and new hashes in `serverCertificateHashes`
+4. Client caches the new fingerprint for its next reconnect
+5. Even if the broadcast is missed, `/auth/v1/response` returns the current
+   hashes after device authentication, and plaintext `GET /fingerprint` on the
+   HTTP port returns the current certificate fingerprint as a hex string
 
 **Caveat:** the rotation broadcast only reaches sessions subscribed to a *live*
 stream — `broadcastControlMsg` returns early when no stream is active, and
 subscribers are only registered when a stream exists at connect time. A
-connected-but-idle client is not notified. The connect-time push in
-`handleSession` is unconditional.
+connected-but-idle client is not notified, but still receives current hashes
+when it next authenticates.
 
 **With `--cert`/`--key`** there is no cert manager at all: no fingerprint push,
 no rotation loop, and no web UI on `:52022`. That is the reverse-proxy /

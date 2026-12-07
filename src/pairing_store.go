@@ -211,7 +211,12 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			LastSeen: now,
 		}
 		s.file.Devices[d.DeviceID] = d
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
+		// A successful re-pair restores the device and must clear any
+		// revocation marker left by an earlier unpair.
+		return clearDeviceRevoked(filepath.Dir(s.path), d.DeviceID)
 	})
 	return d, err
 }
@@ -259,6 +264,9 @@ func (s *deviceStore) removeDevice(id string) (bool, error) {
 		}
 		delete(s.file.Devices, id)
 		if err := s.saveLocked(); err != nil {
+			return err
+		}
+		if err := markDeviceRevoked(filepath.Dir(s.path), id); err != nil {
 			return err
 		}
 		removed = true

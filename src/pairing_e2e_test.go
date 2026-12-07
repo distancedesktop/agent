@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,6 +37,11 @@ func pairTestDevice(t *testing.T, client *http.Client, baseURL, code, name strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	return pairTestDeviceWithKey(t, client, baseURL, code, name, pub, priv)
+}
+
+func pairTestDeviceWithKey(t *testing.T, client *http.Client, baseURL, code, name string, pub ed25519.PublicKey, priv ed25519.PrivateKey) *pairedTestDevice {
+	t.Helper()
 	a, msgA, err := newSPAKE2(code, spakeSideClient, rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -119,9 +127,6 @@ func authenticateTestDevice(t *testing.T, client *http.Client, baseURL string, d
 	}
 	spki := sha256.Sum256(rsp.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	certHash := sha256.Sum256(rsp.TLS.PeerCertificates[0].Raw)
-	if !bytes.Equal(spki[:], d.agentSPKI) || !bytes.Equal(certHash[:], d.agentCert) {
-		t.Fatalf("agent certificate changed unexpectedly: got spki %x cert %x", spki, certHash)
-	}
 	nonce, err := b64.DecodeString(ch.Nonce)
 	if err != nil {
 		t.Fatal(err)
@@ -130,10 +135,10 @@ func authenticateTestDevice(t *testing.T, client *http.Client, baseURL string, d
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ed25519.Verify(d.agentPub, authSignMessage(nonce, d.agentSPKI, d.agentCert), agentSig) {
+	if !ed25519.Verify(d.agentPub, authSignMessage(nonce), agentSig) {
 		t.Fatalf("invalid agent signature in challenge: %s", raw)
 	}
-	sig := ed25519.Sign(d.priv, authSignMessage(nonce, d.agentSPKI, d.agentCert))
+	sig := ed25519.Sign(d.priv, authSignMessage(nonce))
 	var out authResponse
 	rsp, raw = postJSON(t, client, baseURL+"/auth/v1/response", authResponseRequest{
 		DeviceID: d.id,
@@ -144,6 +149,9 @@ func authenticateTestDevice(t *testing.T, client *http.Client, baseURL string, d
 	}
 	if out.Ticket == "" {
 		t.Fatalf("empty ticket in response %s", raw)
+	}
+	if out.SPKIHash != hex.EncodeToString(spki[:]) || out.CertHash != hex.EncodeToString(certHash[:]) {
+		t.Fatalf("auth returned wrong current certificate hashes: %+v", out)
 	}
 	return out.Ticket, rsp.StatusCode
 }
@@ -164,7 +172,7 @@ func startE2EAgent(t *testing.T, dir string) (webBase, wtBase string, svc *pairi
 	up := &webtransport.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	wtMux := http.NewServeMux()
 	svc.registerRoutes(wtMux)
-	wtMux.HandleFunc("/wt", wtHandler(up, cm, svc, ""))
+	wtMux.HandleFunc("/wt", wtHandler(up, svc))
 	wtSrv := &webtransport.Server{H3: &http3.Server{
 		TLSConfig:  cm.TLSConfig(),
 		QUICConfig: &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
@@ -269,5 +277,77 @@ func TestPairingAuthAndRevocationEndToEnd(t *testing.T) {
 	_, status = authenticateTestDevice(t, client, webBase, device)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("revoked device auth status %d, want 401", status)
+	}
+}
+
+func TestUnpairImmediatelyEndsActiveStreamAndNoConnectFingerprintBanner(t *testing.T) {
+	dir := t.TempDir()
+	webBase, wtBase, _, store := startE2EAgent(t, dir)
+	code, _, err := createPairingWindow(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := insecureTestHTTPClient()
+	device := pairTestDevice(t, client, webBase, code, "streaming client")
+	ticket, status := authenticateTestDevice(t, client, webBase, device)
+	if status != http.StatusOK {
+		t.Fatalf("auth status %d", status)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rsp, sess, err := dial(t, ctx, wtBase+"?ticket="+url.QueryEscape(ticket), nil)
+	if err != nil {
+		t.Fatalf("ticketed WT dial: rsp=%v err=%v", rsp, err)
+	}
+	defer sess.CloseWithError(0, "")
+	ctrl, err := sess.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline, _ := ctx.Deadline()
+	ctrl.SetReadDeadline(deadline)
+	msgs := bufio.NewScanner(ctrl)
+	// quic-go only makes a client-initiated stream visible to the server once
+	// it carries data.
+	if _, err := ctrl.Write([]byte(`{"type":"list-displays"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !msgs.Scan() {
+		t.Fatalf("no display list: %v", msgs.Err())
+	}
+	var first struct{ Type string }
+	if err := json.Unmarshal(msgs.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Type != "displays" {
+		t.Fatalf("first pushed control message = %q, want displays (no fresh-pair certificate banner)", first.Type)
+	}
+	if _, err := ctrl.Write([]byte(`{"type":"start","display_id":0}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	started := false
+	for !started && msgs.Scan() {
+		var m struct{ Type string }
+		if err := json.Unmarshal(msgs.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		started = m.Type == "started"
+	}
+	if !started {
+		t.Fatalf("stream did not start: %v", msgs.Err())
+	}
+	if !streamActive() {
+		t.Fatal("stream is not active before unpair")
+	}
+
+	if removed, err := store.removeDevice(device.id); err != nil || !removed {
+		t.Fatalf("remove device: removed=%v err=%v", removed, err)
+	}
+	newPairingAuditWatcher(dir).poll(time.Now())
+	if streamActive() {
+		t.Fatal("stream remained active after its device was unpaired")
+	}
+	if msgs.Scan() {
+		t.Fatalf("control stream still open after unpair; unexpected message %q", msgs.Text())
 	}
 }

@@ -451,7 +451,7 @@ func TestDeviceNameTerminalControlsAreSanitized(t *testing.T) {
 	}
 }
 
-func TestAuthResponseRejectedAfterCertificateRotation(t *testing.T) {
+func TestAuthResponseSurvivesCertificateRotation(t *testing.T) {
 	dir := t.TempDir()
 	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
 	if err != nil {
@@ -484,13 +484,19 @@ func TestAuthResponseRejectedAfterCertificateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig := ed25519.Sign(priv, authSignMessage(nonce, oldSPKI, oldCert))
+	sig := ed25519.Sign(priv, authSignMessage(nonce))
 	var out authResponse
-	rsp, _ = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
+	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
 		DeviceID: d.DeviceID,
 		Sig:      b64.EncodeToString(sig),
 	}, &out)
-	if rsp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("response after rotation status %d, want %d", rsp.StatusCode, http.StatusUnauthorized)
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("response after rotation status %d: %s", rsp.StatusCode, raw)
+	}
+	if out.Ticket == "" {
+		t.Fatal("rotated-cert auth did not return a ticket")
+	}
+	if out.SPKIHash != fmt.Sprintf("%x", newSPKI) || out.CertHash != fmt.Sprintf("%x", newCert) {
+		t.Fatalf("auth returned stale certificate hashes: %+v", out)
 	}
 }

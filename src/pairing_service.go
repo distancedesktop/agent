@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -13,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -43,8 +43,6 @@ type pairingSession struct {
 type authChallenge struct {
 	deviceID string
 	nonce    []byte
-	spkiHash []byte
-	certHash []byte
 	expires  time.Time
 }
 
@@ -350,13 +348,15 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 	transcript := pairingTranscript(sess.pakeA, sess.clientName, sess.id, sess.pakeB)
 	wantConfirm := confirmationMAC(kConfirm, "A", transcript)
 	if subtle.ConstantTimeCompare(confirmA, wantConfirm) != 1 {
-		recordPairingAttempt(s.dir)
+		attempts := recordPairingAttempt(s.dir)
+		auditLog("pairing_attempt_failed", "reason", "bad_confirmation", "attempt", attempts, "max_attempts", pairingMaxAttempts)
 		s.pairError(w)
 		return
 	}
 	plaintext, err := openBox(kSeal, sealed)
 	if err != nil || len(plaintext) < ed25519.PublicKeySize {
-		recordPairingAttempt(s.dir)
+		attempts := recordPairingAttempt(s.dir)
+		auditLog("pairing_attempt_failed", "reason", "bad_sealed_box", "attempt", attempts, "max_attempts", pairingMaxAttempts)
 		s.pairError(w)
 		return
 	}
@@ -365,6 +365,13 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 	if clientName == "" {
 		clientName = sess.clientName
 	}
+	deviceID := deviceIDForPublicKey(clientPub)
+	_, _, alreadyPaired, lookupErr := s.store.lookupDevice(deviceID)
+	if lookupErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
+		return
+	}
+	wasRevoked := deviceWasRevoked(s.dir, deviceID)
 	if _, err := s.store.addDevice(clientPub, clientName); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "pairing failed"})
 		return
@@ -382,6 +389,10 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 	confirmB := confirmationMAC(kConfirm, "B", transcript)
+	auditLog("pairing_success", "device_id", deviceID)
+	if alreadyPaired || wasRevoked {
+		auditLog("device_repaired", "device_id", deviceID)
+	}
 	closePairingWindow(s.dir)
 	writeJSON(w, http.StatusOK, pairFinishResponse{
 		ConfirmB: b64.EncodeToString(confirmB),
@@ -404,15 +415,15 @@ type authResponseRequest struct {
 }
 
 type authResponse struct {
-	Ticket string `json:"ticket"`
+	Ticket   string `json:"ticket"`
+	SPKIHash string `json:"spki_hash"`
+	CertHash string `json:"cert_hash"`
 }
 
-func authSignMessage(nonce, spkiHash, certHash []byte) []byte {
-	msg := make([]byte, 0, len(authDomain)+len(nonce)+len(spkiHash)+len(certHash))
+func authSignMessage(nonce []byte) []byte {
+	msg := make([]byte, 0, len(authDomain)+len(nonce))
 	msg = append(msg, authDomain...)
 	msg = append(msg, nonce...)
-	msg = append(msg, spkiHash...)
-	msg = append(msg, certHash...)
 	return msg
 }
 
@@ -426,24 +437,21 @@ func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if _, _, ok, err := s.store.lookupDevice(req.DeviceID); err != nil {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "challenge", "reason", "store_unavailable")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "device store unavailable"})
 		return
 	} else if !ok {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "challenge", "reason", "unknown_device")
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown device"})
 		return
 	}
 	nonce, err := randomBytes(32)
 	if err != nil {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "challenge", "reason", "internal")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
 		return
 	}
-	spki := s.spkiHash()
-	certHash := s.certHash()
-	if len(spki) != sha256.Size || len(certHash) != sha256.Size {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
-		return
-	}
-	sig := ed25519.Sign(s.store.priv, authSignMessage(nonce, spki, certHash))
+	sig := ed25519.Sign(s.store.priv, authSignMessage(nonce))
 	key := b64.EncodeToString(nonce)
 	s.mu.Lock()
 	s.cleanupLocked(time.Now())
@@ -452,8 +460,9 @@ func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Requ
 			delete(s.challenges, key)
 		}
 	}
-	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, spkiHash: append([]byte(nil), spki...), certHash: append([]byte(nil), certHash...), expires: time.Now().Add(authChallengeLifetime)}
+	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, expires: time.Now().Add(authChallengeLifetime)}
 	s.mu.Unlock()
+	auditLog("auth_challenge_issued", "device_id", req.DeviceID)
 	writeJSON(w, http.StatusOK, authChallengeResponse{Nonce: key, AgentSig: b64.EncodeToString(sig)})
 }
 
@@ -468,15 +477,18 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 	}
 	_, clientPub, ok, err := s.store.lookupDevice(req.DeviceID)
 	if err != nil {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "store_unavailable")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "device store unavailable"})
 		return
 	}
 	if !ok {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "unknown_device")
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown device"})
 		return
 	}
 	sig, err := decodeB64Field(req.Sig, ed25519.SignatureSize)
 	if err != nil || len(sig) != ed25519.SignatureSize {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "bad_signature")
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
 		return
 	}
@@ -499,16 +511,26 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 		delete(s.challenges, chKey)
 	}
 	s.mu.Unlock()
-	currentSPKI := s.spkiHash()
-	currentCert := s.certHash()
-	if !found || len(ch.spkiHash) != sha256.Size || len(ch.certHash) != sha256.Size ||
-		!bytes.Equal(ch.spkiHash, currentSPKI) || !bytes.Equal(ch.certHash, currentCert) ||
-		!ed25519.Verify(clientPub, authSignMessage(ch.nonce, ch.spkiHash, ch.certHash), sig) {
+	if !found {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "no_challenge")
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
+		return
+	}
+	if !ed25519.Verify(clientPub, authSignMessage(ch.nonce), sig) {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "bad_signature")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
+		return
+	}
+	spki := s.spkiHash()
+	certHash := s.certHash()
+	if len(spki) != sha256.Size || len(certHash) != sha256.Size {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "internal")
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
 		return
 	}
 	ticket, err := randomB64(32)
 	if err != nil {
+		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "internal")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
 		return
 	}
@@ -516,31 +538,36 @@ func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Reque
 	s.tickets[ticket] = authTicket{deviceID: req.DeviceID, expires: time.Now().Add(authTicketLifetime)}
 	s.mu.Unlock()
 	s.store.touchDevice(req.DeviceID)
-	writeJSON(w, http.StatusOK, authResponse{Ticket: ticket})
+	auditLog("auth_challenge_pass", "device_id", req.DeviceID)
+	writeJSON(w, http.StatusOK, authResponse{
+		Ticket:   ticket,
+		SPKIHash: fmt.Sprintf("%x", spki),
+		CertHash: fmt.Sprintf("%x", certHash),
+	})
 }
 
 // consumeTicket atomically validates and consumes a single-use ticket.
 // The device must still be paired when the ticket is presented; revocation
 // invalidates even unexpired tickets that have not been used yet.
-func (s *pairingService) consumeTicket(ticket string) bool {
+func (s *pairingService) consumeTicket(ticket string) (string, bool) {
 	if ticket == "" {
-		return false
+		return "", false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cleanupLocked(time.Now())
 	t, ok := s.tickets[ticket]
 	if !ok || time.Now().After(t.expires) {
-		return false
+		return "", false
 	}
 	if _, _, ok, err := s.store.lookupDevice(t.deviceID); err != nil {
-		return false
+		return "", false
 	} else if !ok {
 		delete(s.tickets, ticket)
-		return false
+		return "", false
 	}
 	delete(s.tickets, ticket)
-	return true
+	return t.deviceID, true
 }
 
 func (s *pairingService) registerRoutes(mux *http.ServeMux) {

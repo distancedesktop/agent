@@ -1,6 +1,6 @@
 import type { Display, ConnectPayload } from '../types'
 import { el, toast } from '../util'
-import { authenticate, deletePairing, loadPairingRecord, pairWithAgent } from '../pairing'
+import { authenticate, chooseReconnectDisplay, deletePairing, loadLastDisplay, loadPairingRecord, pairWithAgent, saveLastDisplay } from '../pairing'
 
 export interface ConnectDeps {
   /** Connect + fetch the display list. Resolves with displays or rejects. */
@@ -9,6 +9,15 @@ export interface ConnectDeps {
   startStream: (displayId: number) => void
   /** Called once a connection succeeds. */
   onConnected?: (payload: ConnectPayload) => void
+  /** Test seam for pairing storage/network operations. Production uses the real implementations. */
+  pairing?: Partial<{
+    authenticate: typeof authenticate
+    deletePairing: typeof deletePairing
+    loadLastDisplay: typeof loadLastDisplay
+    loadPairingRecord: typeof loadPairingRecord
+    pairWithAgent: typeof pairWithAgent
+    saveLastDisplay: typeof saveLastDisplay
+  }>
 }
 
 /** Pairing-first landing screen for the viewer embedded in the agent. */
@@ -22,8 +31,8 @@ export class ConnectScreen {
     this.deps = deps
   }
 
-  render(): void {
-    void this.renderAsync()
+  render(): Promise<void> {
+    return this.renderAsync()
   }
 
   private async renderAsync(): Promise<void> {
@@ -34,7 +43,7 @@ export class ConnectScreen {
         el('span', { class: 'dot' }),
         el('h1', { text: 'Distance Desktop' })
       ]),
-      el('div', { class: 'subtitle', text: 'Pair once, then reconnect without certificates or viewer tokens.' })
+      el('div', { class: 'subtitle', text: 'Pair once, then reconnect automatically.' })
     )
 
     const apiField = el('div', { class: 'field' }, [el('label', { text: 'Agent web address' })])
@@ -51,22 +60,25 @@ export class ConnectScreen {
     this.connectBtn = el('button', { class: 'btn primary', text: 'Connect' }) as HTMLButtonElement
 
     const apiBase = normalizeAPIBase(apiInput.value)
-    const record = await loadPairingRecord(apiBase)
+    const pair = this.pairing()
+    const record = await pair.loadPairingRecord(apiBase)
     if (record) {
       card.append(
         el('div', { class: 'muted', text: `Paired as ${record.clientName} (${record.deviceId.slice(0, 12)}…)` }),
         el('div', { class: 'muted', text: 'Connect uses your stored device key and a one-time ticket.' })
       )
-      this.connectBtn.textContent = 'Connect'
+      this.connectBtn.textContent = 'Reconnecting…'
+      this.connectBtn.disabled = true
       this.connectBtn.addEventListener('click', () => this.doConnect(apiInput.value, undefined, undefined))
       const forget = el('button', { class: 'btn ghost', text: 'Forget this browser' }) as HTMLButtonElement
       forget.addEventListener('click', async () => {
-        await deletePairing(normalizeAPIBase(apiInput.value))
+        await pair.deletePairing(normalizeAPIBase(apiInput.value))
         this.render()
       })
       actions.append(this.connectBtn, forget)
       card.append(actions)
       this.root.append(card)
+      await this.doConnect(apiInput.value, undefined, undefined, true)
       return
     }
 
@@ -90,46 +102,69 @@ export class ConnectScreen {
     this.root.append(card)
   }
 
-  private async doConnect(apiBaseRaw: string, code?: string, name?: string): Promise<void> {
+
+  private pairing() {
+    const override = this.deps.pairing ?? {}
+    return {
+      authenticate: override.authenticate ?? authenticate,
+      deletePairing: override.deletePairing ?? deletePairing,
+      loadLastDisplay: override.loadLastDisplay ?? loadLastDisplay,
+      loadPairingRecord: override.loadPairingRecord ?? loadPairingRecord,
+      pairWithAgent: override.pairWithAgent ?? pairWithAgent,
+      saveLastDisplay: override.saveLastDisplay ?? saveLastDisplay
+    }
+  }
+
+  private async doConnect(apiBaseRaw: string, code?: string, name?: string, auto = false): Promise<void> {
     const apiBase = normalizeAPIBase(apiBaseRaw)
     if (!apiBase) {
       toast('Enter the agent web address', 'err')
       return
     }
+    const pair = this.pairing()
     this.connectBtn.disabled = true
     const oldLabel = this.connectBtn.textContent || 'Connect'
     this.connectBtn.textContent = code ? 'Pairing…' : 'Authenticating…'
     try {
       if (code !== undefined) {
-        await pairWithAgent(apiBase, code, name || defaultDeviceName())
+        await pair.pairWithAgent(apiBase, code, name || defaultDeviceName())
       }
-      const auth = await authenticate(apiBase)
+      const auth = await pair.authenticate(apiBase)
       const u = new URL(apiBase)
       const payload: ConnectPayload = {
         host: u.hostname,
         port: auth.wtPort,
         fingerprint: auth.fingerprint,
         ticket: auth.ticket,
-        label: auth.record.clientName
+        label: auth.record.clientName,
+        apiBase
       }
       const displays = await this.deps.connectAndList(payload)
       this.deps.onConnected?.(payload)
-      this.showDisplays(displays, payload)
+      if (auto) {
+        const displayID = chooseReconnectDisplay(displays, await pair.loadLastDisplay(apiBase))
+        if (displayID !== undefined) {
+          this.deps.startStream(displayID)
+          return
+        }
+      }
+      this.showDisplays(displays, payload, apiBase)
     } catch (e) {
       const err = e as Error & { status?: number }
       if (err.status === 401) {
-        await deletePairing(apiBase)
+        await pair.deletePairing(apiBase)
         toast('This device was unpaired. Pair again.', 'err')
         this.render()
         return
       }
       toast(`${code ? 'Pairing' : 'Connection'} failed: ${err.message}`, 'err')
       this.connectBtn.disabled = false
-      this.connectBtn.textContent = oldLabel
+      this.connectBtn.textContent = code ? oldLabel : 'Connect'
+
     }
   }
 
-  private showDisplays(displays: Display[], payload: ConnectPayload): void {
+  private showDisplays(displays: Display[], payload: ConnectPayload, apiBase: string): void {
     this.root.innerHTML = ''
     const card = el('div', { class: 'connect-card' })
     card.append(
@@ -145,7 +180,10 @@ export class ConnectScreen {
         el('div', { class: 'name', text: `Display ${d.id}` }),
         el('div', { class: 'res', text: `${d.width}×${d.height} @ ${d.refresh_rate || '?'}Hz` })
       ]) as HTMLButtonElement
-      tile.addEventListener('click', () => this.deps.startStream(d.id))
+      tile.addEventListener('click', () => {
+        void this.pairing().saveLastDisplay(apiBase, d.id)
+        this.deps.startStream(d.id)
+      })
       grid.append(tile)
     }
     card.append(grid)
