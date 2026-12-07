@@ -21,26 +21,30 @@ type controlRequest struct {
 }
 
 func handleSession(wtSess *webtransport.Session) {
-	handleSessionForDevice(wtSess, "")
+	handleSessionForDevice(wrapWTSession(wtSess), "")
 }
 
-func handleSessionForDevice(wtSess *webtransport.Session, deviceID string) {
-	ctx := wtSess.Context()
+func handleWTSessionForDevice(wtSess *webtransport.Session, deviceID string) {
+	handleSessionForDevice(wrapWTSession(wtSess), deviceID)
+}
 
-	sub := &subscriber{sess: wtSess, deviceID: deviceID}
+func handleSessionForDevice(sess sessionTransport, deviceID string) {
+	ctx := sess.Context()
+
+	sub := &subscriber{sess: sess, deviceID: deviceID}
 	registerDeviceSession(sub)
 	defer unregisterDeviceSession(sub)
 
-	remote := wtSess.RemoteAddr()
+	remote := sess.RemoteAddr()
 	log.Printf("session start from %s", remote)
 
-	stream, err := wtSess.AcceptStream(ctx)
+	ctrl, err := sess.AcceptControl()
 	if err != nil {
-		log.Printf("session %s: accept stream: %v", remote, err)
+		log.Printf("session %s: accept control: %v", remote, err)
 		return
 	}
-	sub.ctrl = stream
-	log.Printf("session %s: control stream accepted", remote)
+	sub.ctrl = ctrl
+	log.Printf("session %s: control channel accepted", remote)
 
 	stateMu.Lock()
 	if state != nil {
@@ -52,7 +56,7 @@ func handleSessionForDevice(wtSess *webtransport.Session, deviceID string) {
 	stateMu.Unlock()
 
 	defer func() {
-		stream.Close()
+		ctrl.Close()
 		stateMu.Lock()
 		leaveStream(sub)
 		stateMu.Unlock()
@@ -66,29 +70,35 @@ func handleSessionForDevice(wtSess *webtransport.Session, deviceID string) {
 		sendControlMsg(sub, map[string]any{"type": "displays", "displays": displays})
 	}
 
-	log.Printf("session %s: entering decode loop", remote)
-	dec := json.NewDecoder(sub.ctrl)
+	log.Printf("session %s: entering control loop", remote)
+	type msgResult struct {
+		data []byte
+		err  error
+	}
+	msgCh := make(chan msgResult, 8)
+	go func() {
+		for {
+			data, err := ctrl.ReadMessage()
+			msgCh <- msgResult{data: data, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
 		var req controlRequest
-
-		type msgResult struct {
-			req controlRequest
-			err error
-		}
-		msgCh := make(chan msgResult, 1)
-		go func() {
-			var m controlRequest
-			err := dec.Decode(&m)
-			msgCh <- msgResult{req: m, err: err}
-		}()
-
 		select {
 		case res := <-msgCh:
 			if res.err != nil {
-				log.Printf("session %s: decode: %v", remote, res.err)
+				log.Printf("session %s: control read: %v", remote, res.err)
 				return
 			}
-			req = res.req
+			if err := json.Unmarshal(res.data, &req); err != nil {
+				log.Printf("session %s: control decode: %v", remote, err)
+				sendControlMsg(sub, map[string]string{"type": "error", "message": "invalid control message"})
+				continue
+			}
 		case <-ctx.Done():
 			log.Printf("session %s: context cancelled while waiting for message: %v", remote, ctx.Err())
 			return
@@ -215,9 +225,7 @@ func broadcastControlMsg(msg map[string]any) {
 	defer state.subMu.Unlock()
 	log.Printf("broadcast: %s to %d subscriber(s)", msg["type"], len(state.subscribers))
 	for sub := range state.subscribers {
-		sub.ctrlMu.Lock()
-		json.NewEncoder(sub.ctrl).Encode(msg)
-		sub.ctrlMu.Unlock()
+		sendControlMsg(sub, msg)
 	}
 }
 
@@ -227,9 +235,12 @@ func sendControlMsg(sub *subscriber, msg any) {
 	} else if m, ok := msg.(map[string]string); ok {
 		log.Printf("send to %s: %s", sub.sess.RemoteAddr(), m["type"])
 	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		log.Printf("send to %s: marshal control: %v", sub.sess.RemoteAddr(), err)
+		return
+	}
 	sub.ctrlMu.Lock()
-	_ = sub.ctrl.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
-	_ = json.NewEncoder(sub.ctrl).Encode(msg)
-	_ = sub.ctrl.SetWriteDeadline(time.Time{})
+	_ = sub.ctrl.WriteMessage(data)
 	sub.ctrlMu.Unlock()
 }

@@ -25,11 +25,12 @@ func deviceIDForPublicKey(pub ed25519.PublicKey) string {
 }
 
 type pairedDevice struct {
-	DeviceID string `json:"device_id"`
-	Name     string `json:"name"`
-	Pubkey   string `json:"pubkey"`
-	PairedAt string `json:"paired_at"`
-	LastSeen string `json:"last_seen"`
+	DeviceID   string `json:"device_id"`
+	Name       string `json:"name"`
+	Pubkey     string `json:"pubkey"`
+	SessionKey string `json:"session_key,omitempty"`
+	PairedAt   string `json:"paired_at"`
+	LastSeen   string `json:"last_seen"`
 }
 
 type deviceStoreFile struct {
@@ -196,6 +197,10 @@ func sanitizeDeviceName(name string) string {
 }
 
 func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevice, error) {
+	return s.addDeviceWithSessionKey(pub, name, nil)
+}
+
+func (s *deviceStore) addDeviceWithSessionKey(pub ed25519.PublicKey, name string, sessionKey []byte) (pairedDevice, error) {
 	var d pairedDevice
 	err := s.withFreshStore(func() error {
 		now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -209,6 +214,9 @@ func (s *deviceStore) addDevice(pub ed25519.PublicKey, name string) (pairedDevic
 			Pubkey:   b64.EncodeToString(pub),
 			PairedAt: now,
 			LastSeen: now,
+		}
+		if len(sessionKey) == 32 {
+			d.SessionKey = b64.EncodeToString(sessionKey)
 		}
 		// Do not report a pairing successful when the revocation ledger is
 		// unreadable: lookupDevice correctly refuses authentication in that

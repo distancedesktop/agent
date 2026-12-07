@@ -56,6 +56,8 @@ export interface ConnectPayload {
   port?: number
   fingerprint: string
   ticket: string
+  deviceId: string
+  sessionKey: CryptoKey
   label?: string
   apiBase?: string
 }

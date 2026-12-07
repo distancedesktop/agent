@@ -126,7 +126,7 @@ func wtHandler(up *webtransport.Upgrader, auth *pairingService) http.HandlerFunc
 			return
 		}
 		log.Printf("WT upgrade succeeded from %s", remote)
-		go handleSessionForDevice(s, deviceID)
+		go handleWTSessionForDevice(s, deviceID)
 	}
 }
 
@@ -159,7 +159,7 @@ func main() {
 
 	addr := flag.String("addr", ":52020", "WebTransport listen address (UDP)")
 	webAddr := flag.String("web", ":52022", "Web UI listen address (TCP)")
-	httpAddr := flag.String("http", ":52021", "plaintext fingerprint endpoint listen address (TCP; empty disables)")
+	httpAddr := flag.String("http", ":52021", "plaintext pairing API and encrypted WebSocket listen address (TCP; empty disables)")
 	fingerprintOnly := flag.Bool("fingerprint", false, "print the SHA-256 fingerprint and exit")
 	customCert := flag.String("cert", "", "TLS certificate path (ECDSA P-256 PEM)")
 	customKey := flag.String("key", "", "TLS private key path (ECDSA P-256 PEM)")
@@ -323,11 +323,13 @@ func main() {
 	}()
 
 	if *httpAddr != "" {
-		go startFingerprintHTTP(*httpAddr, certHash)
+		go startPlaintextHTTP(*httpAddr, pairing, spkiHash, certHash, boundWTPort)
 	}
 	if cm != nil {
 		go certRotationLoop(cm)
-		go startWebUI(*webAddr, cm, pairing, boundWTPort)
+	}
+	if *webAddr != "" {
+		go startWebUI(*webAddr, tlsConfig, pairing, spkiHash, certHash, boundWTPort)
 	}
 
 	sig := make(chan os.Signal, 1)

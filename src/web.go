@@ -18,51 +18,100 @@ import (
 //go:embed web/dist
 var webDistFS embed.FS
 
-// startWebUI serves the built distance-web single-page app (web/dist) over
-// HTTPS on :52022 and exposes /api/info for the viewer to auto-discover the
-// agent fingerprint + IPs.
-//
-// HTTPS (not plaintext HTTP) is required so the page is a secure context and
-// can open a WebTransport connection with a pinned self-signed certificate.
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Pairing and auth are cryptographic protocols and no endpoint here uses
+		// cookies, so cross-origin browser clients do not increase the ambient
+		// authority of these APIs. Plain HTTP is needed for the self-signed-agent
+		// fallback path, where HTTPS browser certificate trust is impossible.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "content-type, authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func fingerprintResponse(w http.ResponseWriter, r *http.Request, certHash func() []byte) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	fp := certHash()
+	if len(fp) != sha256.Size {
+		http.Error(w, "fingerprint unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = io.WriteString(w, fmt.Sprintf("%x", fp))
+}
 
 // fingerprintHTTPHandler serves only the current certificate fingerprint as
 // plaintext. It is intentionally unauthenticated: the fingerprint is a
-// WebTransport connection parameter, not an authentication secret, and clients
-// need it after a certificate rotation makes their pinned TLS check fail.
+// WebTransport connection parameter, not an authentication secret.
 func fingerprintHTTPHandler(certHash func() []byte) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fingerprint", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		fp := certHash()
-		if len(fp) != sha256.Size {
-			http.Error(w, "fingerprint unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = io.WriteString(w, fmt.Sprintf("%x", fp))
+		fingerprintResponse(w, r, certHash)
 	})
 	return mux
 }
 
-func startFingerprintHTTP(addr string, certHash func() []byte) {
+func agentInfoResponse(w http.ResponseWriter, spkiHash, certHash func() []byte, wtPort int) {
+	w.Header().Set("Content-Type", "application/json")
+	fp := certHash()
+	spki := spkiHash()
+	json.NewEncoder(w).Encode(map[string]any{
+		"fingerprint": fmt.Sprintf("%x", fp),
+		"spki_hash":   fmt.Sprintf("%x", spki),
+		"wt_port":     wtPort,
+		"websocket":   true,
+		"ips":         localIPs(),
+	})
+}
+
+func agentAPIHandler(pairing *pairingService, spkiHash, certHash func() []byte, wtPort int) http.Handler {
+	mux := http.NewServeMux()
+	if pairing != nil {
+		pairing.registerPairingRoutes(mux)
+	}
+	mux.HandleFunc("/fingerprint", func(w http.ResponseWriter, r *http.Request) {
+		fingerprintResponse(w, r, certHash)
+	})
+	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
+		agentInfoResponse(w, spkiHash, certHash, wtPort)
+	})
+	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash))
+	return corsMiddleware(mux)
+}
+
+// startPlaintextHTTP serves the pairing API and encrypted WebSocket transport
+// without TLS. This is the self-signed-agent path: browsers cannot pin a
+// certificate for fetch or WebSocket, so the application protocol authenticates
+// and encrypts the session with the key established by pairing.
+func startPlaintextHTTP(addr string, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int) {
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      fingerprintHTTPHandler(certHash),
+		Handler:      agentAPIHandler(pairing, spkiHash, certHash, wtPort),
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
 		IdleTimeout:  30 * time.Second,
 	}
-	log.Printf("fingerprint endpoint on http://%s/fingerprint", addr)
+	log.Printf("plaintext pairing API and WS on http://%s", addr)
 	if err := srv.ListenAndServe(); err != nil {
-		log.Printf("fingerprint endpoint: %v", err)
+		log.Printf("plaintext endpoint: %v", err)
 	}
 }
 
-func startWebUI(addr string, cm *certManager, pairing *pairingService, wtPort int) {
+// startWebUI serves the built distance-web single-page app (web/dist), the
+// pairing API and the encrypted WebSocket transport over HTTPS. When the
+// certificate is CA-trusted this is the WSS path; with the generated
+// self-signed cert it remains useful after the browser cert click-through.
+func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int) {
 	sub, err := fs.Sub(webDistFS, "web/dist")
 	if err != nil {
 		log.Fatalf("web ui: embed sub: %v", err)
@@ -73,16 +122,13 @@ func startWebUI(addr string, cm *certManager, pairing *pairingService, wtPort in
 	if pairing != nil {
 		pairing.registerRoutes(mux)
 	}
-	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
-		ips := localIPs()
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"fingerprint": cm.FingerprintHex(),
-			"spki_hash":   fmt.Sprintf("%x", certManagerSPKIHash(cm)()),
-			"wt_port":     wtPort,
-			"ips":         ips,
-		})
+	mux.HandleFunc("/fingerprint", func(w http.ResponseWriter, r *http.Request) {
+		fingerprintResponse(w, r, certHash)
 	})
+	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
+		agentInfoResponse(w, spkiHash, certHash, wtPort)
+	})
+	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// SPA fallback: known files are served directly, everything else falls
 		// back to index.html so client-side routing works.
@@ -103,20 +149,20 @@ func startWebUI(addr string, cm *certManager, pairing *pairingService, wtPort in
 		fileServer.ServeHTTP(w, r)
 	})
 
-	tlsCfg := &tls.Config{
-		GetCertificate: cm.getCertificate,
-		NextProtos:     []string{"h2", "http/1.1"},
-		MinVersion:     tls.VersionTLS12,
+	tlsCfg := baseTLSConfig.Clone()
+	tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+	if tlsCfg.MinVersion == 0 {
+		tlsCfg.MinVersion = tls.VersionTLS12
 	}
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      mux,
+		Handler:      corsMiddleware(mux),
 		TLSConfig:    tlsCfg,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
-	log.Printf("Web UI on https://%s", addr)
+	log.Printf("Web UI, pairing API and WSS on https://%s", addr)
 	if err := srv.ListenAndServeTLS("", ""); err != nil {
 		log.Printf("web ui: %v", err)
 	}

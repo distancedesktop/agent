@@ -30,6 +30,9 @@ export interface PairingRecord {
   spkiHashHex: string
   fingerprint: string
   pairedAt: number
+  // Non-extractable HKDF key derived during pairing. Structured-cloned into
+  // IndexedDB with the record; it is never exported as bytes after pairing.
+  sessionKey?: CryptoKey
 }
 
 export interface AgentInfo {
@@ -102,11 +105,12 @@ function spakeFinish(state: SpakeState, peerMsg: Uint8Array): Uint8Array {
   return k.toBytes()
 }
 
-function keys(shared: Uint8Array): { kConfirm: Uint8Array; kSeal: Uint8Array } {
+function keys(shared: Uint8Array): { kConfirm: Uint8Array; kSeal: Uint8Array; kSession: Uint8Array } {
   const salt = enc.encode('distance-pair-v1')
   return {
     kConfirm: hkdf(sha256, shared, salt, enc.encode('confirm'), 32),
-    kSeal: hkdf(sha256, shared, salt, enc.encode('seal'), 32)
+    kSeal: hkdf(sha256, shared, salt, enc.encode('seal'), 32),
+    kSession: hkdf(sha256, shared, salt, enc.encode('session'), 32)
   }
 }
 
@@ -234,7 +238,7 @@ export async function pairWithAgent(apiBase: string, code: string, clientName: s
   })
   const pakeB = b64decode(start.pake_msg_B)
   const shared = spakeFinish(spake, pakeB)
-  const { kConfirm, kSeal } = keys(shared)
+  const { kConfirm, kSeal, kSession } = keys(shared)
   const transcript = pairingTranscript(spake.msg, clientName, start.session_id, pakeB)
   const plaintext = concatBytes(identity.publicKey, enc.encode(clientName))
   const sealedClient = await seal(kSeal, plaintext)
@@ -248,13 +252,16 @@ export async function pairWithAgent(apiBase: string, code: string, clientName: s
   if (b64encode(gotConfirm) !== b64encode(wantConfirm)) throw new Error('Agent key confirmation failed')
   const agentPlaintext = await open(kSeal, b64decode(finish.sealed))
   if (agentPlaintext.length !== 96) throw new Error('Agent identity response was malformed')
+  const sessionKey = await crypto.subtle.importKey('raw', kSession as BufferSource, 'HKDF', false, ['deriveKey'])
+  kSession.fill(0)
   const record: PairingRecord = {
     deviceId: identity.deviceId,
     clientName,
     agentPubkey: b64encode(agentPlaintext.slice(0, 32)),
     spkiHashHex: bytesToHex(agentPlaintext.slice(32, 64)),
     fingerprint: bytesToHex(agentPlaintext.slice(64, 96)),
-    pairedAt: Date.now()
+    pairedAt: Date.now(),
+    sessionKey
   }
   await idbPut(recordKey(apiBase), record)
   return record

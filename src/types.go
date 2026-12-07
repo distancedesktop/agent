@@ -6,8 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/okdaichi/webtransport-go"
-
 	"distancedesktop/agent/src/backend"
 	"distancedesktop/agent/src/input"
 )
@@ -22,13 +20,13 @@ func (s *stringList) Set(v string) error {
 	return nil
 }
 
-// subscriber wraps one WebTransport session's control + video streams.
+// subscriber wraps one transport session's control + video channels.
 type subscriber struct {
-	sess     *webtransport.Session
+	sess     sessionTransport
 	deviceID string
-	ctrl     *webtransport.Stream
+	ctrl     controlChannel
 	ctrlMu   sync.Mutex
-	video    *webtransport.SendStream
+	video    videoFrameWriter
 	// needKey holds back frames from a late joiner until the next keyframe.
 	// Guarded by streamState.subMu.
 	needKey        bool

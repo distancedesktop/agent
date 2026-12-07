@@ -65,7 +65,7 @@ export class ConnectScreen {
     if (record) {
       card.append(
         el('div', { class: 'muted', text: `Paired as ${record.clientName} (${record.deviceId.slice(0, 12)}…)` }),
-        el('div', { class: 'muted', text: 'Connect uses your stored device key and a one-time ticket.' })
+        el('div', { class: 'muted', text: 'Connect uses your stored device key and pairing session key.' })
       )
       this.connectBtn.textContent = autoConnect ? 'Reconnecting…' : 'Connect'
       this.connectBtn.disabled = autoConnect
@@ -131,11 +131,14 @@ export class ConnectScreen {
       }
       const auth = await pair.authenticate(apiBase)
       const u = new URL(apiBase)
+      if (!auth.record.sessionKey) throw new Error('This pairing predates encrypted WebSocket transport. Forget this browser and pair again.')
       const payload: ConnectPayload = {
         host: u.hostname,
         port: auth.wtPort,
         fingerprint: auth.fingerprint,
         ticket: auth.ticket,
+        deviceId: auth.record.deviceId,
+        sessionKey: auth.record.sessionKey,
         label: auth.record.clientName,
         apiBase
       }

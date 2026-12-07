@@ -1,5 +1,5 @@
 import '../style.css'
-import { Transport, wtUrl } from './transport'
+import { Transport } from './transport'
 import { Decoder } from './decoder'
 import { InputController } from './input'
 import { ConnectScreen, type ConnectDeps } from './ui/connect'
@@ -108,12 +108,21 @@ window.addEventListener('keydown', (e) => {
   }
 })
 
+function wsURL(apiBase: string): string {
+  const u = new URL(apiBase)
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'
+  u.pathname = '/ws'
+  u.search = ''
+  u.hash = ''
+  return u.toString()
+}
+
 const deps: ConnectDeps = {
   connectAndList: (payload: ConnectPayload) =>
     new Promise<Display[]>((resolve, reject) => {
-      const url = wtUrl(payload.host, payload.port ?? 52020, payload.ticket)
+      const url = wsURL(payload.apiBase ?? location.origin)
       transport
-        .connect({ url, fingerprintHex: payload.fingerprint })
+        .connect({ url, deviceId: payload.deviceId, sessionKey: payload.sessionKey })
         .then(() => {
           pendingList = { resolve, reject }
           transport.listDisplays()
