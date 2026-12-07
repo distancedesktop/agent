@@ -48,6 +48,13 @@ func TestGeneratedKeyFileIsOwnerOnly(t *testing.T) {
 func TestGeneratedCertIncludesTailscaleMagicDNS(t *testing.T) {
 	mockTailscaleStatus(t, `{"Self":{"DNSName":"host.example-tailnet.ts.net."},"MagicDNSSuffix":"example-tailnet.ts.net"}`)
 	dir := t.TempDir()
+	cmNoRotate, err := newCertManagerMode(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmNoRotate.entries) != 1 {
+		t.Fatalf("fingerprint-only load rotated cert chain to %d entries", len(cmNoRotate.entries))
+	}
 	cm, err := newCertManager(dir)
 	if err != nil {
 		t.Fatal(err)

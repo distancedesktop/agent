@@ -291,6 +291,8 @@ async function authenticateOnce(apiBase: string): Promise<{ ticket: string; fing
   })
   if (!/^[0-9a-f]{64}$/i.test(out.cert_hash)) throw new Error('Agent returned a malformed certificate hash')
   const currentRecord: PairingRecord = { ...record, spkiHashHex: out.spki_hash, fingerprint: out.cert_hash }
+  const latest = await loadPairingRecord(apiBase)
+  if (!latest || latest.deviceId !== record.deviceId) throw new Error('Pairing was forgotten')
   await idbPut(recordKey(apiBase), currentRecord)
   return { ticket: out.ticket, fingerprint: out.cert_hash, wtPort, record: currentRecord }
 }

@@ -6,7 +6,7 @@ export interface ConnectDeps {
   /** Connect + fetch the display list. Resolves with displays or rejects. */
   connectAndList: (payload: ConnectPayload) => Promise<Display[]>
   /** Begin streaming a chosen display. */
-  startStream: (displayId: number) => void
+  startStream: (displayId: number, onError?: (err: Error) => void) => void
   /** Called once a connection succeeds. */
   onConnected?: (payload: ConnectPayload) => void
   /** Test seam for pairing storage/network operations. Production uses the real implementations. */
@@ -31,11 +31,11 @@ export class ConnectScreen {
     this.deps = deps
   }
 
-  render(): Promise<void> {
-    return this.renderAsync()
+  render(autoConnect = false): Promise<void> {
+    return this.renderAsync(autoConnect)
   }
 
-  private async renderAsync(): Promise<void> {
+  private async renderAsync(autoConnect: boolean): Promise<void> {
     this.root.innerHTML = ''
     const card = el('div', { class: 'connect-card' })
     card.append(
@@ -67,8 +67,8 @@ export class ConnectScreen {
         el('div', { class: 'muted', text: `Paired as ${record.clientName} (${record.deviceId.slice(0, 12)}…)` }),
         el('div', { class: 'muted', text: 'Connect uses your stored device key and a one-time ticket.' })
       )
-      this.connectBtn.textContent = 'Reconnecting…'
-      this.connectBtn.disabled = true
+      this.connectBtn.textContent = autoConnect ? 'Reconnecting…' : 'Connect'
+      this.connectBtn.disabled = autoConnect
       this.connectBtn.addEventListener('click', () => this.doConnect(apiInput.value, undefined, undefined))
       const forget = el('button', { class: 'btn ghost', text: 'Forget this browser' }) as HTMLButtonElement
       forget.addEventListener('click', async () => {
@@ -78,7 +78,7 @@ export class ConnectScreen {
       actions.append(this.connectBtn, forget)
       card.append(actions)
       this.root.append(card)
-      await this.doConnect(apiInput.value, undefined, undefined, true)
+      if (autoConnect) await this.doConnect(apiInput.value, undefined, undefined, true)
       return
     }
 
@@ -144,7 +144,7 @@ export class ConnectScreen {
       if (auto) {
         const displayID = chooseReconnectDisplay(displays, await pair.loadLastDisplay(apiBase))
         if (displayID !== undefined) {
-          this.deps.startStream(displayID)
+          this.deps.startStream(displayID, () => this.showDisplays(displays, payload, apiBase))
           return
         }
       }

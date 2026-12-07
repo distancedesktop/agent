@@ -221,7 +221,7 @@ func main() {
 		}
 	} else {
 		var err error
-		cm, err = newCertManager(cfgDir)
+		cm, err = newCertManagerMode(cfgDir, !*fingerprintOnly)
 		if err != nil {
 			log.Fatalf("cert manager: %v", err)
 		}

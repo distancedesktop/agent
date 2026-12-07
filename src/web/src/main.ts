@@ -24,6 +24,7 @@ const stats = new StatsOverlay(statsEl)
 const input = new InputController((m: InputMessage) => transport.send(m))
 
 let currentAPIBase: string | undefined
+let startErrorHandler: ((err: Error) => void) | undefined
 let pendingList: { resolve: (d: Display[]) => void; reject: (e: Error) => void } | null = null
 
 transport.onMessage((msg: ControlMessage) => handleMessage(msg))
@@ -48,6 +49,10 @@ function handleMessage(msg: ControlMessage): void {
       if (pendingList) {
         pendingList.reject(new Error(msg.message))
         pendingList = null
+      } else if (startErrorHandler) {
+        const handler = startErrorHandler
+        startErrorHandler = undefined
+        handler(new Error(msg.message))
       } else {
         toast(`Agent: ${msg.message}`, 'err')
       }
@@ -66,6 +71,7 @@ function handleMessage(msg: ControlMessage): void {
 }
 
 function onStarted(msg: Extract<ControlMessage, { type: 'started' }>): void {
+  startErrorHandler = undefined
   decoder.configure(msg.codec, msg.width, msg.height, REQUESTED_FPS)
   stats.update({ width: msg.width, height: msg.height })
   connectEl.classList.add('hidden')
@@ -78,6 +84,7 @@ function onStarted(msg: Extract<ControlMessage, { type: 'started' }>): void {
 }
 
 function onStreamEnded(kind: string): void {
+  startErrorHandler = undefined
   transport.close()
   toast(kind === 'stopped' ? 'Stream stopped' : 'Stream ended', 'info')
   input.detach()
@@ -120,7 +127,8 @@ const deps: ConnectDeps = {
         })
         .catch(reject)
     }),
-  startStream: (displayId: number) => {
+  startStream: (displayId: number, onError?: (err: Error) => void) => {
+    startErrorHandler = onError
     transport.start(displayId, { fps: REQUESTED_FPS })
   },
   onConnected: (payload) => {
@@ -129,4 +137,4 @@ const deps: ConnectDeps = {
 }
 
 const connectScreen = new ConnectScreen(connectEl, deps)
-connectScreen.render()
+connectScreen.render(true)

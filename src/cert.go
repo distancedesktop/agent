@@ -140,6 +140,10 @@ func certHasDNSName(entry certEntry, want string) bool {
 }
 
 func newCertManager(dir string) (*certManager, error) {
+	return newCertManagerMode(dir, true)
+}
+
+func newCertManagerMode(dir string, rotateForMagicDNS bool) (*certManager, error) {
 	cm := &certManager{dir: dir}
 	os.MkdirAll(dir, 0700)
 
@@ -167,7 +171,7 @@ func newCertManager(dir string) (*certManager, error) {
 		cm.entries = append(cm.entries, entry)
 	}
 
-	if magicDNS := tailscaleMagicDNSName(); magicDNS != "" && !certHasDNSName(cm.entries[0], magicDNS) {
+	if magicDNS := tailscaleMagicDNSName(); rotateForMagicDNS && magicDNS != "" && !certHasDNSName(cm.entries[0], magicDNS) {
 		log.Printf("active cert is missing tailnet MagicDNS SAN %q; rotating", magicDNS)
 		if _, err := cm.Rotate(); err != nil {
 			return nil, fmt.Errorf("rotate cert for MagicDNS SAN: %w", err)

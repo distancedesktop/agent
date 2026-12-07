@@ -96,7 +96,7 @@ test('paired reload authenticates and starts the last display without a Connect 
       pairWithAgent: async () => stored
     }
   })
-  await screen.render()
+  await screen.render(true)
   assert.equal(payloads.length, 1)
   assert.equal(payloads[0].fingerprint, rotatedHash)
   assert.deepEqual(started, [1])
@@ -119,6 +119,61 @@ test('paired reload falls back to display selection when the last display is gon
       pairWithAgent: async () => stored
     }
   })
-  await screen.render()
+  await screen.render(true)
   assert.deepEqual(started, [])
+})
+
+
+test('stream end render does not reconnect without a new page load', async () => {
+  installFakeDOM()
+  const { ConnectScreen } = await import(bundlePath)
+  const stored = pairedRecord('cert-hash')
+  let connectCalls = 0
+  const screen = new ConnectScreen(new FakeElement('div'), {
+    connectAndList: async () => {
+      connectCalls++
+      return displays
+    },
+    startStream: () => {},
+    pairing: {
+      loadPairingRecord: async () => stored,
+      authenticate: async () => ({ ticket: 'ticket', fingerprint: 'cert-hash', wtPort: 52020, record: stored }),
+      loadLastDisplay: async () => 1,
+      saveLastDisplay: async () => {},
+      deletePairing: async () => {},
+      pairWithAgent: async () => stored
+    }
+  })
+  await screen.render(false)
+  assert.equal(connectCalls, 0)
+})
+
+function textOf(node) {
+  return [node.textContent || '', ...node.children.map((child) => typeof child === 'string' ? child : textOf(child))].join(' ')
+}
+
+test('rejected automatic start falls back to the display picker', async () => {
+  installFakeDOM()
+  const { ConnectScreen } = await import(bundlePath)
+  const stored = pairedRecord('cert-hash')
+  let startError
+  const root = new FakeElement('div')
+  const screen = new ConnectScreen(root, {
+    connectAndList: async () => displays,
+    startStream: (_id, onError) => {
+      startError = onError
+    },
+    pairing: {
+      loadPairingRecord: async () => stored,
+      authenticate: async () => ({ ticket: 'ticket', fingerprint: 'cert-hash', wtPort: 52020, record: stored }),
+      loadLastDisplay: async () => 1,
+      saveLastDisplay: async () => {},
+      deletePairing: async () => {},
+      pairWithAgent: async () => stored
+    }
+  })
+  await screen.render(true)
+  assert.equal(typeof startError, 'function')
+  startError(new Error('display rejected'))
+  assert.match(textOf(root), /Choose a display/)
 })
