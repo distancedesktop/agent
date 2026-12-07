@@ -324,10 +324,15 @@ export class Transport {
       this.statsTimer = globalThis.setInterval(() => this.tickStats(), 1000)
 
       const upgrade = auth.webtransport
+      let upgraded = false
       if (opts.preferWebTransport !== false && upgrade && typeof upgrade.url === 'string' && typeof WebTransport !== 'undefined') {
         const fingerprint = typeof upgrade.fingerprint === 'string' ? upgrade.fingerprint : ''
-        const upgraded = await this.tryWebTransportUpgrade(upgrade.url, fingerprint)
-        if (upgraded) this.promoteWebTransport()
+        upgraded = await this.tryWebTransportUpgrade(upgrade.url, fingerprint)
+      }
+      if (upgraded) {
+        this.promoteWebTransport()
+      } else if (ws.readyState !== WebSocket.OPEN) {
+        throw new Error('websocket closed while negotiating the transport')
       }
     } catch (err) {
       try { ws.close() } catch { /* ignore */ }
