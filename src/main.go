@@ -323,13 +323,13 @@ func main() {
 	}()
 
 	if *httpAddr != "" {
-		go startPlaintextHTTP(*httpAddr, pairing, spkiHash, certHash, boundWTPort)
+		go startPlaintextHTTP(*httpAddr, pairing, spkiHash, certHash, boundWTPort, cm != nil)
 	}
 	if cm != nil {
 		go certRotationLoop(cm)
 	}
 	if *webAddr != "" {
-		go startWebUI(*webAddr, tlsConfig, pairing, spkiHash, certHash, boundWTPort)
+		go startWebUI(*webAddr, tlsConfig, pairing, spkiHash, certHash, boundWTPort, cm != nil)
 	}
 
 	sig := make(chan os.Signal, 1)

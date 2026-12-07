@@ -255,7 +255,7 @@ func websocketHostForWT(host string, wtPort int) string {
 	return net.JoinHostPort(hostname, strconv.Itoa(wtPort))
 }
 
-func webtransportUpgradeInfo(r *http.Request, pairing *pairingService, deviceID string, wtPort int, certHash func() []byte) map[string]any {
+func webtransportUpgradeInfo(r *http.Request, pairing *pairingService, deviceID string, wtPort int, certHash func() []byte, includeCertPin bool) map[string]any {
 	if wtPort <= 0 || pairing == nil {
 		return nil
 	}
@@ -266,7 +266,7 @@ func webtransportUpgradeInfo(r *http.Request, pairing *pairingService, deviceID 
 	info := map[string]any{
 		"url": fmt.Sprintf("https://%s/wt?ticket=%s", websocketHostForWT(r.Host, wtPort), ticket),
 	}
-	if fp := certHash(); len(fp) == sha256.Size {
+	if fp := certHash(); includeCertPin && len(fp) == sha256.Size {
 		info["algorithm"] = "sha-256"
 		info["fingerprint"] = fmt.Sprintf("%x", fp)
 	}
@@ -284,7 +284,7 @@ func failWSHandshake(conn *websocket.Conn, message string) {
 // The ticket-based HTTP auth flow is intentionally not used here: on plaintext
 // ws:// URLs a query ticket would expose the bearer secret, while the pairing
 // session key authenticates and encrypts the channel without any ambient credential.
-func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *pairingService, wtPort int, certHash func() []byte) {
+func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *pairingService, wtPort int, certHash func() []byte, includeCertPin bool) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// There are no cookies or ambient credentials on this endpoint. The
 		// encrypted pairing-key handshake below is the authentication, so browser
@@ -365,7 +365,7 @@ func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *p
 		Type:         "server-auth",
 		ClientNonce:  hello.Nonce,
 		ServerNonce:  b64.EncodeToString(serverNonce),
-		WebTransport: webtransportUpgradeInfo(r, pairing, hello.DeviceID, wtPort, certHash),
+		WebTransport: webtransportUpgradeInfo(r, pairing, hello.DeviceID, wtPort, certHash, includeCertPin),
 	}
 	if err := secure.writeEncrypted(handshakeCtx, wsKindControl, wsJSON(serverAuth)); err != nil {
 		return
@@ -384,8 +384,8 @@ func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *p
 	go handleSessionForDevice(sess, hello.DeviceID)
 }
 
-func wsHandler(pairing *pairingService, wtPort int, certHash func() []byte) http.HandlerFunc {
+func wsHandler(pairing *pairingService, wtPort int, certHash func() []byte, includeCertPin bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		acceptEncryptedWebSocket(w, r, pairing, wtPort, certHash)
+		acceptEncryptedWebSocket(w, r, pairing, wtPort, certHash, includeCertPin)
 	}
 }

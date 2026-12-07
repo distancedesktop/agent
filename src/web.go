@@ -77,7 +77,7 @@ func agentInfoResponse(w http.ResponseWriter, spkiHash, certHash func() []byte, 
 	})
 }
 
-func agentAPIHandler(pairing *pairingService, spkiHash, certHash func() []byte, wtPort int) http.Handler {
+func agentAPIHandler(pairing *pairingService, spkiHash, certHash func() []byte, wtPort int, includeCertPin bool) http.Handler {
 	mux := http.NewServeMux()
 	if pairing != nil {
 		pairing.registerPairingRoutes(mux)
@@ -88,7 +88,7 @@ func agentAPIHandler(pairing *pairingService, spkiHash, certHash func() []byte, 
 	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
 		agentInfoResponse(w, spkiHash, certHash, wtPort)
 	})
-	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash))
+	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash, includeCertPin))
 	return corsMiddleware(mux)
 }
 
@@ -96,10 +96,10 @@ func agentAPIHandler(pairing *pairingService, spkiHash, certHash func() []byte, 
 // without TLS. This is the self-signed-agent path: browsers cannot pin a
 // certificate for fetch or WebSocket, so the application protocol authenticates
 // and encrypts the session with the key established by pairing.
-func startPlaintextHTTP(addr string, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int) {
+func startPlaintextHTTP(addr string, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int, includeCertPin bool) {
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      agentAPIHandler(pairing, spkiHash, certHash, wtPort),
+		Handler:      agentAPIHandler(pairing, spkiHash, certHash, wtPort, includeCertPin),
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
 		IdleTimeout:  30 * time.Second,
@@ -114,7 +114,7 @@ func startPlaintextHTTP(addr string, pairing *pairingService, spkiHash, certHash
 // pairing API and the encrypted WebSocket transport over HTTPS. When the
 // certificate is CA-trusted this is the WSS path; with the generated
 // self-signed cert it remains useful after the browser cert click-through.
-func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int) {
+func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService, spkiHash, certHash func() []byte, wtPort int, includeCertPin bool) {
 	sub, err := fs.Sub(webDistFS, "web/dist")
 	if err != nil {
 		log.Fatalf("web ui: embed sub: %v", err)
@@ -131,7 +131,7 @@ func startWebUI(addr string, baseTLSConfig *tls.Config, pairing *pairingService,
 	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
 		agentInfoResponse(w, spkiHash, certHash, wtPort)
 	})
-	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash))
+	mux.HandleFunc("/ws", wsHandler(pairing, wtPort, certHash, includeCertPin))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// SPA fallback: known files are served directly, everything else falls
 		// back to index.html so client-side routing works.

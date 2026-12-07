@@ -47,7 +47,7 @@ func TestEncryptedWebSocketHandshakeAndControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	pairing := newPairingService(dir, store, func() []byte { return spki }, func() []byte { return certHash })
-	server := httptest.NewServer(wsHandler(pairing, 55220, func() []byte { return certHash }))
+	server := httptest.NewServer(wsHandler(pairing, 55220, func() []byte { return certHash }, true))
 	defer server.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -181,7 +181,7 @@ func TestEncryptedWebSocketAcceptsEarlierPairingSessionKey(t *testing.T) {
 	certHash := make([]byte, sha256.Size)
 	spki := make([]byte, sha256.Size)
 	pairing := newPairingService(dir, store, func() []byte { return spki }, func() []byte { return certHash })
-	server := httptest.NewServer(wsHandler(pairing, 55220, func() []byte { return certHash }))
+	server := httptest.NewServer(wsHandler(pairing, 55220, func() []byte { return certHash }, true))
 	defer server.Close()
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
 
