@@ -115,7 +115,43 @@ type relayedAttempt struct {
 	relaySessionID  string
 	clientSessionID string
 	attemptID       string
-	closer          func()
+
+	mu     sync.Mutex
+	closer func()
+	closed bool
+}
+
+func (a *relayedAttempt) setCloser(closer func()) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		if closer != nil {
+			closer()
+		}
+		return
+	}
+	a.closer = closer
+	a.mu.Unlock()
+}
+
+func (a *relayedAttempt) close() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
+	closer := a.closer
+	a.mu.Unlock()
+	if closer != nil {
+		closer()
+	}
+}
+
+func (a *relayedAttempt) isClosed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closed
 }
 
 type relaySessionMeta struct {
@@ -600,6 +636,7 @@ func (r *relayClient) prepareAttempt(t *relayTunnel, msg map[string]any) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	attempt.setCloser(cancel)
 	hdr := http.Header{}
 	hdr.Set("Authorization", "Bearer "+token)
 	switch dataTransport {
@@ -622,7 +659,10 @@ func (r *relayClient) prepareAttempt(t *relayTunnel, msg map[string]any) error {
 			}
 			return fmt.Errorf("WT data dial status=%d: %w", status, err)
 		}
-		attempt.closer = func() { _ = sess.CloseWithError(0, "relay session closed") }
+		attempt.setCloser(func() { _ = sess.CloseWithError(0, "relay session closed") })
+		if attempt.isClosed() {
+			return errors.New("relay session closed before WT data dial completed")
+		}
 		handleSessionForDevice(wrapRelayedWTSession(sess), "")
 	case "wss":
 		conn, rsp, err := websocket.Dial(ctx, dataURL, &websocket.DialOptions{HTTPClient: r.httpClientOrDefault(), HTTPHeader: hdr})
@@ -633,7 +673,10 @@ func (r *relayClient) prepareAttempt(t *relayTunnel, msg map[string]any) error {
 			}
 			return fmt.Errorf("WSS data dial status=%d: %w", status, err)
 		}
-		attempt.closer = func() { _ = conn.Close(websocket.StatusNormalClosure, "relay session closed") }
+		attempt.setCloser(func() { _ = conn.Close(websocket.StatusNormalClosure, "relay session closed") })
+		if attempt.isClosed() {
+			return errors.New("relay session closed before WSS data dial completed")
+		}
 		conn.SetReadLimit(e2eMaxPlaintext + 64)
 		store, hostID := currentE2EIdentity()
 		handshakeCtx, handshakeCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -662,9 +705,7 @@ func (r *relayClient) handleSessionClose(msg map[string]any) {
 	}
 	r.sessionsMu.Unlock()
 	for _, attempt := range attempts {
-		if attempt.closer != nil {
-			attempt.closer()
-		}
+		attempt.close()
 	}
 	r.closeRTC(attemptID, relaySessionID)
 	if relaySessionID != "" {

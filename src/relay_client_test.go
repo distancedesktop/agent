@@ -356,3 +356,51 @@ func TestEstablishedWTTunnelDropRetriesWTImmediately(t *testing.T) {
 	}
 	t.Fatalf("WT was not retried after established tunnel dropped; dials=%d", wtDials)
 }
+
+func TestSessionCloseCancelsPendingWSSDataDial(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	wssURL := "wss://" + strings.TrimPrefix(server.URL, "https://")
+	cfg := &relayEnrollmentConfig{BaseURL: server.URL, EnrollmentToken: "ent", HostID: "host", RelayOrigins: []string{server.URL}}
+	client := newRelayClient(cfg, nil, nil)
+	client.httpClient = server.Client()
+	client.sessionsMu.Lock()
+	client.sessions["rs_close"] = relaySessionMeta{relaySessionID: "rs_close", clientSessionID: "cs_close", started: time.Now()}
+	client.sessionsMu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		done <- client.prepareAttempt(nil, map[string]any{
+			"type":              "prepare-attempt",
+			"relay_session_id":  "rs_close",
+			"client_session_id": "cs_close",
+			"attempt_id":        "attempt_close",
+			"data_transport":    "wss",
+			"agent_data_url":    wssURL,
+			"agent_data_token":  "adt_test",
+		})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		client.sessionsMu.Lock()
+		_, pending := client.attempts["attempt_close"]
+		client.sessionsMu.Unlock()
+		if pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("attempt was not registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	client.handleSessionClose(map[string]any{"type": "session-close", "relay_session_id": "rs_close", "attempt_id": "attempt_close"})
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("pending dial unexpectedly succeeded after session-close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("session-close did not cancel pending WSS data dial")
+	}
+}
