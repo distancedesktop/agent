@@ -178,6 +178,7 @@ type relayClient struct {
 
 	currentMu   sync.Mutex
 	currentConn relayControlConn
+	lastWTProbe time.Time
 
 	dialWT  func(context.Context) (relayControlConn, error)
 	dialWSS func(context.Context) (relayControlConn, error)
@@ -418,12 +419,11 @@ func (r *relayClient) CloseTunnelForReregister() {
 
 func (r *relayClient) run(ctx context.Context) {
 	backoff := 500 * time.Millisecond
-	var lastWTProbe time.Time
 	for ctx.Err() == nil {
 		var conn relayControlConn
 		var err error
 		transport := "wt"
-		if lastWTProbe.IsZero() || time.Since(lastWTProbe) >= 5*time.Minute {
+		if r.lastWTProbe.IsZero() || time.Since(r.lastWTProbe) >= 5*time.Minute {
 			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			conn, err = r.dialWT(dialCtx)
 			cancel()
@@ -431,11 +431,17 @@ func (r *relayClient) run(ctx context.Context) {
 				// The cooldown applies to fallback operation after a WT dial failure.
 				// A previously established WT tunnel does not prove WT is broken, so
 				// its disconnect does not start this cooldown.
-				lastWTProbe = time.Now()
+				r.lastWTProbe = time.Now()
 				log.Printf("relay WT tunnel: %v", err)
 			}
 		} else {
 			err = errors.New("WT re-probe interval has not elapsed")
+		}
+		if err == nil && transport == "wt" {
+			// A successful WT attempt is not a failed probe. Clearing the failure
+			// timestamp lets the next reconnect retry WT immediately even when the
+			// established tunnel drops soon after it was dialed.
+			r.lastWTProbe = time.Time{}
 		}
 		if err != nil {
 			transport = "wss"

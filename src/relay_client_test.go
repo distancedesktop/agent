@@ -331,6 +331,10 @@ func TestEstablishedWTTunnelDropRetriesWTImmediately(t *testing.T) {
 	var wtMu sync.Mutex
 	wtDials := 0
 	client.dialWT = func(context.Context) (relayControlConn, error) {
+		// Simulate the stale probe timestamp a successful reconnect would otherwise
+		// carry from the failed probe that preceded it. A successful WT dial must
+		// clear it before the tunnel is considered established.
+		client.lastWTProbe = time.Now()
 		wtMu.Lock()
 		wtDials++
 		wtMu.Unlock()
