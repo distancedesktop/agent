@@ -650,6 +650,13 @@ func (r *relayClient) prepareAttempt(t *relayTunnel, msg map[string]any) error {
 	}
 	r.rememberAttempt(attempt)
 	defer r.forgetAttempt(attemptID)
+	r.sessionsMu.Lock()
+	_, sessionStillKnown := r.sessions[relaySessionID]
+	r.sessionsMu.Unlock()
+	if !sessionStillKnown {
+		attempt.close()
+		return errors.New("relay session closed before attempt registration")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
