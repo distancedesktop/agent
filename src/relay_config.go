@@ -114,6 +114,12 @@ func validateRelayEnrollment(cfg *relayEnrollmentConfig) error {
 		}
 		cfg.RelayOrigins[i] = normalized
 	}
+	// relay_origins are additional trusted origins, not a replacement for the
+	// enrolled relay itself. Preserve the enrolled origin even when operators
+	// configure backups or migration endpoints.
+	if !stringSliceContains(cfg.RelayOrigins, base) {
+		cfg.RelayOrigins = append([]string{base}, cfg.RelayOrigins...)
+	}
 	for _, endpoint := range cfg.EndpointHints {
 		if endpoint.URL == "" || endpoint.Transport == "" {
 			return errors.New("relay endpoint hints require transport and url")

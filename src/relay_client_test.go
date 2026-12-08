@@ -246,3 +246,21 @@ func TestRelayEnrollmentFileRequiresPrivateMode(t *testing.T) {
 		t.Fatal("world-readable relay enrollment accepted")
 	}
 }
+
+func TestValidateRelayEnrollmentKeepsEnrolledOriginWithExtras(t *testing.T) {
+	cfg := &relayEnrollmentConfig{
+		BaseURL:         "https://relay.example/",
+		EnrollmentToken: "token",
+		HostID:          "host",
+		RelayOrigins:    []string{"https://relay-backup.example"},
+	}
+	if err := validateRelayEnrollment(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !relayURLOwned(cfg, "https://relay.example/v1/data/wt") {
+		t.Fatalf("enrolled relay missing from dial-back allowlist: %#v", cfg.RelayOrigins)
+	}
+	if !relayURLOwned(cfg, "https://relay-backup.example/v1/data/wt") {
+		t.Fatalf("additional relay missing from dial-back allowlist: %#v", cfg.RelayOrigins)
+	}
+}
