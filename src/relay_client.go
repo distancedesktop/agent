@@ -490,10 +490,21 @@ func jsonString(v any) string {
 
 func (r *relayClient) handleTunnelMessage(t *relayTunnel, raw []byte) {
 	// Relay sessions are short-lived connect intents. Bound metadata even if the
-	// relay never sends an explicit close for an abandoned intent.
+	// relay never sends an explicit close for an abandoned intent, but keep it
+	// while an RTC answerer exists: trickle ICE can continue after the initial
+	// connect-intent lifetime.
+	activeRTCSessions := map[string]struct{}{}
+	r.rtcMu.Lock()
+	for _, rtc := range r.rtcs {
+		activeRTCSessions[rtc.relaySessionID] = struct{}{}
+	}
+	r.rtcMu.Unlock()
 	r.sessionsMu.Lock()
 	for id, session := range r.sessions {
 		if time.Since(session.started) > 2*time.Minute {
+			if _, active := activeRTCSessions[id]; active {
+				continue
+			}
 			delete(r.sessions, id)
 		}
 	}

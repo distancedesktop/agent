@@ -404,3 +404,30 @@ func TestSessionCloseCancelsPendingWSSDataDial(t *testing.T) {
 		t.Fatal("session-close did not cancel pending WSS data dial")
 	}
 }
+
+func TestRelaySessionMetadataSurvivesExpiryWhileRTCActive(t *testing.T) {
+	client := newRelayClient(&relayEnrollmentConfig{}, nil, nil)
+	client.sessionsMu.Lock()
+	client.sessions["rs_rtc"] = relaySessionMeta{relaySessionID: "rs_rtc", clientSessionID: "cs", started: time.Now().Add(-3 * time.Minute)}
+	client.sessionsMu.Unlock()
+	client.rtcMu.Lock()
+	client.rtcs["attempt_rtc"] = newRTCAnswerer(client, "rs_rtc", "attempt_rtc")
+	client.rtcMu.Unlock()
+	client.handleTunnelMessage(nil, []byte(`{"type":"heartbeat-ack","sent_at_ms":1}`))
+	client.sessionsMu.Lock()
+	_, kept := client.sessions["rs_rtc"]
+	client.sessionsMu.Unlock()
+	if !kept {
+		t.Fatal("active RTC relay session metadata expired")
+	}
+	client.rtcMu.Lock()
+	delete(client.rtcs, "attempt_rtc")
+	client.rtcMu.Unlock()
+	client.handleTunnelMessage(nil, []byte(`{"type":"heartbeat-ack","sent_at_ms":2}`))
+	client.sessionsMu.Lock()
+	_, kept = client.sessions["rs_rtc"]
+	client.sessionsMu.Unlock()
+	if kept {
+		t.Fatal("abandoned relay session metadata was not expired")
+	}
+}
