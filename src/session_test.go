@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
-	"io"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,11 +105,32 @@ func (s *stopStream) closed() bool {
 
 // startStopTestAgent serves handleSession on a loopback WebTransport server backed
 // by a fake backend and returns the /wt URL.
-func startStopTestAgent(t *testing.T) (string, *stopBackend) {
+func startStopTestAgent(t *testing.T) (string, *stopBackend, func(string, string) *e2eTestClient) {
 	t.Helper()
 	fb := &stopBackend{}
 	prev := activeBackend
 	activeBackend = fb
+	store, agentPub := makeE2ETestStore(t)
+	// Use a deterministic non-zero test seed.
+	var clientPriv ed25519.PrivateKey
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(0x40 + i)
+	}
+	clientPriv = ed25519.NewKeyFromSeed(seed)
+	clientPub := clientPriv.Public().(ed25519.PublicKey)
+	pairingKey := make([]byte, 32)
+	for i := range pairingKey {
+		pairingKey[i] = byte(0x70 + i)
+	}
+	if _, err := store.addDeviceWithSessionKey(clientPub, "session test viewer", pairingKey); err != nil {
+		t.Fatal(err)
+	}
+	factory := func(clientSessionID, attemptID string) *e2eTestClient {
+		client := newE2ETestClient(t, agentPub, pairingKey, clientSessionID, attemptID)
+		client.setLongTermIdentity(clientPriv)
+		return client
+	}
 	cm, err := newCertManager(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -141,24 +163,34 @@ func startStopTestAgent(t *testing.T) (string, *stopBackend) {
 		}
 		if streamActive() {
 			t.Error("stream still active after all viewers disconnected")
+			stateMu.Lock()
+			teardown()
+			stateMu.Unlock()
 		}
 		srv.Close()
 		conn.Close()
 		activeBackend = prev
 	})
-	return "https://" + conn.LocalAddr().String() + "/wt", fb
+	return "https://" + conn.LocalAddr().String() + "/wt", fb, factory
 }
 
 type testViewer struct {
-	t     *testing.T
-	sess  *webtransport.Session
-	ctrl  *webtransport.Stream
-	msgs  chan map[string]any
-	video *webtransport.ReceiveStream
+	t      *testing.T
+	sess   *webtransport.Session
+	ctrl   *webtransport.Stream
+	client *e2eTestClient
+	msgs   chan map[string]any
+	video  *webtransport.ReceiveStream
 }
 
-func dialViewer(t *testing.T, url string) *testViewer {
+var testViewerAttemptCounter atomic.Uint64
+
+func dialViewer(t *testing.T, url string, factory func(string, string) *e2eTestClient) *testViewer {
 	t.Helper()
+	n := testViewerAttemptCounter.Add(1)
+	clientSessionID := fmt.Sprintf("cs_session_test_%d", n)
+	attemptID := fmt.Sprintf("attempt_session_test_%d", n)
+	client := factory(clientSessionID, attemptID)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}}}
@@ -171,19 +203,41 @@ func dialViewer(t *testing.T, url string) *testViewer {
 	if err != nil {
 		t.Fatalf("open control: %v", err)
 	}
-	v := &testViewer{t: t, sess: sess, ctrl: ctrl, msgs: make(chan map[string]any, 64)}
+	if err := writeU32Frame(ctrl, client.clientHelloRaw); err != nil {
+		t.Fatalf("write client hello: %v", err)
+	}
+	serverHello, err := readU32Frame(ctrl, e2eMaxHandshake)
+	if err != nil {
+		t.Fatalf("read server hello: %v", err)
+	}
+	clientAuth := client.finishHandshake(serverHello)
+	if err := writeU32Frame(ctrl, clientAuth); err != nil {
+		t.Fatalf("write client auth: %v", err)
+	}
+	serverAuth, err := readU32Frame(ctrl, e2eMaxHandshake+32)
+	if err != nil {
+		t.Fatalf("read server auth: %v", err)
+	}
+	client.verifyServerAuth(serverAuth)
+	v := &testViewer{t: t, sess: sess, ctrl: ctrl, client: client, msgs: make(chan map[string]any, 64)}
 	t.Cleanup(func() { sess.CloseWithError(0, "") })
 	go func() {
 		defer close(v.msgs)
-		dec := json.NewDecoder(ctrl)
 		for {
+			envelope, err := readU32Frame(ctrl, e2eMaxPlaintext+32)
+			if err != nil {
+				return
+			}
+			payload := client.openControl(envelope)
 			var m map[string]any
-			if err := dec.Decode(&m); err != nil {
+			if err := json.Unmarshal(payload, &m); err != nil {
 				return
 			}
 			v.msgs <- m
 		}
 	}()
+	v.send("select-attempt")
+	v.expect("selected")
 	v.send("list-displays")
 	v.expect("displays")
 	return v
@@ -191,8 +245,17 @@ func dialViewer(t *testing.T, url string) *testViewer {
 
 func (v *testViewer) send(typ string) {
 	v.t.Helper()
-	if err := json.NewEncoder(v.ctrl).Encode(map[string]any{"type": typ}); err != nil {
-		v.t.Fatalf("send %s: %v", typ, err)
+	payload := []byte(`{"type":"` + typ + `"}`)
+	if typ == "select-attempt" {
+		payload = v.client.selectionPayload()
+	}
+	v.sendPayload(payload)
+}
+
+func (v *testViewer) sendPayload(payload []byte) {
+	v.t.Helper()
+	if err := writeU32Frame(v.ctrl, v.client.sealControl(payload)); err != nil {
+		v.t.Fatalf("send %s: %v", payload, err)
 	}
 }
 
@@ -243,6 +306,11 @@ func (v *testViewer) start() {
 	v.t.Helper()
 	v.send("start")
 	v.expect("started")
+	if v.video != nil {
+		// Relay v1 uses one WT video stream per end-to-end session. Rejoining a
+		// capture reuses that lane instead of accepting a second stream.
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	vs, err := v.sess.AcceptUniStream(ctx)
@@ -255,20 +323,39 @@ func (v *testViewer) start() {
 // readVideo reads at least n bytes of video, failing on EOF or timeout.
 func (v *testViewer) readVideo(n int) {
 	v.t.Helper()
-	v.video.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.ReadFull(v.video, make([]byte, n)); err != nil {
-		v.t.Fatalf("read video: %v", err)
+	deadline := time.Now().Add(5 * time.Second)
+	read := 0
+	for read < n {
+		v.video.SetReadDeadline(deadline)
+		envelope, err := readU32Frame(v.video, e2eMaxPlaintext+32)
+		if err != nil {
+			v.t.Fatalf("read video envelope: %v", err)
+		}
+		payload := v.client.openVideo(envelope)
+		read += len(payload)
 	}
 }
 
-// expectVideoEnd drains video until it ends, failing if it is still flowing.
-func (v *testViewer) expectVideoEnd() {
+// expectVideoIdle verifies that detaching from a capture does not close the
+// session-long video lane and does not keep media flowing. Control and video
+// are separate WT streams, so a frame already in flight may arrive after the
+// stopped acknowledgement; drain those, then require one quiet interval.
+func (v *testViewer) expectVideoIdle() {
 	v.t.Helper()
-	v.video.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, err := io.Copy(io.Discard, v.video)
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		v.t.Fatalf("video still open")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v.video.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		envelope, err := readU32Frame(v.video, e2eMaxPlaintext+32)
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				v.video.SetReadDeadline(time.Time{})
+				return
+			}
+			v.t.Fatalf("video lane closed or errored after stop: %v", err)
+		}
+		if time.Now().After(deadline) {
+			v.t.Fatalf("video continued after stop: %d bytes", len(envelope))
+		}
 	}
 }
 
@@ -279,16 +366,16 @@ func streamActive() bool {
 }
 
 func TestNonOwnerStopOnlyDetachesThatViewer(t *testing.T) {
-	url, fb := startStopTestAgent(t)
-	owner := dialViewer(t, url)
+	url, fb, factory := startStopTestAgent(t)
+	owner := dialViewer(t, url, factory)
 	owner.start()
-	viewer := dialViewer(t, url)
+	viewer := dialViewer(t, url, factory)
 	viewer.start()
 	viewer.readVideo(64)
 
 	viewer.send("stop")
 	viewer.expect("stopped")
-	viewer.expectVideoEnd()
+	viewer.expectVideoIdle()
 
 	owner.expectNo("stream-ended", 200*time.Millisecond)
 	owner.readVideo(4096)
@@ -308,17 +395,17 @@ func TestNonOwnerStopOnlyDetachesThatViewer(t *testing.T) {
 }
 
 func TestOwnerStopEndsStreamForEveryone(t *testing.T) {
-	url, fb := startStopTestAgent(t)
-	owner := dialViewer(t, url)
+	url, fb, factory := startStopTestAgent(t)
+	owner := dialViewer(t, url, factory)
 	owner.start()
-	viewer := dialViewer(t, url)
+	viewer := dialViewer(t, url, factory)
 	viewer.start()
 	viewer.readVideo(64)
 
 	owner.send("stop")
 	owner.expect("stopped")
 	viewer.expect("stream-ended")
-	viewer.expectVideoEnd()
+	viewer.expectVideoIdle()
 	if streamActive() {
 		t.Fatal("stream still active after owner stop")
 	}
@@ -363,16 +450,18 @@ func TestNonOwnerStopPreservesOwnersHeldInput(t *testing.T) {
 	previous := newInjector
 	newInjector = func() (input.Injector, error) { return recorder, nil }
 	t.Cleanup(func() { newInjector = previous })
-	url, _ := startStopTestAgent(t)
-	owner := dialViewer(t, url)
+	url, _, factory := startStopTestAgent(t)
+	owner := dialViewer(t, url, factory)
 	owner.start()
-	viewer := dialViewer(t, url)
+	viewer := dialViewer(t, url, factory)
 	viewer.start()
-	if err := json.NewEncoder(owner.ctrl).Encode(map[string]any{
+	inputPayload, err := json.Marshal(map[string]any{
 		"type": "input", "kind": "key", "code": "KeyA", "down": true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
+	owner.sendPayload(inputPayload)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		presses, _, _ := recorder.counts()
@@ -389,7 +478,7 @@ func TestNonOwnerStopPreservesOwnersHeldInput(t *testing.T) {
 	stateMu.Unlock()
 	viewer.send("stop")
 	viewer.expect("stopped")
-	viewer.expectVideoEnd()
+	viewer.expectVideoIdle()
 	stateMu.Lock()
 	preserved := state != nil && state.input == controller
 	stateMu.Unlock()

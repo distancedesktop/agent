@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	certValidity = 13 * 24 * time.Hour
-	rotateBefore = 7 * 24 * time.Hour
+	certValidity        = 13 * 24 * time.Hour
+	rotateBefore        = 7 * 24 * time.Hour
+	advertiseNextBefore = 8 * 24 * time.Hour
 )
 
 type certEntry struct {
@@ -37,6 +38,7 @@ type certEntry struct {
 type certManager struct {
 	mu      sync.RWMutex
 	entries []certEntry
+	next    *certEntry
 	dir     string
 }
 
@@ -247,6 +249,36 @@ func (cm *certManager) ActiveFingerprint() []byte {
 	return cm.entries[0].Fingerprint
 }
 
+// NextFingerprint returns the pre-generated replacement certificate fingerprint
+// once rotation is planned. Generating it at least a day before activation lets
+// enrolled relays advertise current and next hashes with overlap.
+func (cm *certManager) NextFingerprint() []byte {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if len(cm.entries) == 0 {
+		return nil
+	}
+	if !time.Now().Add(advertiseNextBefore).After(cm.entries[0].NotAfter) {
+		return nil
+	}
+	if cm.next != nil && time.Now().Before(cm.next.NotAfter) {
+		return append([]byte(nil), cm.next.Fingerprint...)
+	}
+	entry, err := cm.generateNext()
+	if err != nil {
+		log.Printf("next cert generation: %v", err)
+		return nil
+	}
+	cm.next = &entry
+	return append([]byte(nil), entry.Fingerprint...)
+}
+
+func (cm *certManager) NeedsNextAdvertisement() bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.entries) > 0 && cm.next == nil && time.Now().Add(advertiseNextBefore).After(cm.entries[0].NotAfter) && !time.Now().Add(rotateBefore).After(cm.entries[0].NotAfter)
+}
+
 func (cm *certManager) NeedsRotation() bool {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
@@ -272,6 +304,8 @@ func (cm *certManager) Rotate() ([]byte, error) {
 	keyPath := filepath.Join(cm.dir, "ec-key.pem")
 	prevCertPath := filepath.Join(cm.dir, "ec-cert.previous.pem")
 	prevKeyPath := filepath.Join(cm.dir, "ec-key.previous.pem")
+	nextCertPath := filepath.Join(cm.dir, "ec-cert.next.pem")
+	nextKeyPath := filepath.Join(cm.dir, "ec-key.next.pem")
 
 	if len(cm.entries) > 0 {
 		_ = os.Remove(prevCertPath)
@@ -280,7 +314,20 @@ func (cm *certManager) Rotate() ([]byte, error) {
 		_ = os.Rename(keyPath, prevKeyPath)
 	}
 
-	entry, err := cm.generate()
+	var entry certEntry
+	var err error
+	if cm.next != nil && time.Now().Before(cm.next.NotAfter) {
+		if renameErr := os.Rename(nextCertPath, certPath); renameErr != nil {
+			err = renameErr
+		} else if renameErr := os.Rename(nextKeyPath, keyPath); renameErr != nil {
+			err = renameErr
+		} else {
+			entry = *cm.next
+		}
+		cm.next = nil
+	} else {
+		entry, err = cm.generate()
+	}
 	if err != nil {
 		if len(cm.entries) > 0 {
 			_ = os.Rename(prevCertPath, certPath)
@@ -288,6 +335,8 @@ func (cm *certManager) Rotate() ([]byte, error) {
 		}
 		return nil, err
 	}
+	_ = os.Remove(nextCertPath)
+	_ = os.Remove(nextKeyPath)
 
 	cm.entries = append([]certEntry{entry}, cm.entries...)
 	cm.pruneLocked()
@@ -309,6 +358,14 @@ func (cm *certManager) pruneLocked() {
 }
 
 func (cm *certManager) generate() (certEntry, error) {
+	return cm.generateAt(filepath.Join(cm.dir, "ec-cert.pem"), filepath.Join(cm.dir, "ec-key.pem"))
+}
+
+func (cm *certManager) generateNext() (certEntry, error) {
+	return cm.generateAt(filepath.Join(cm.dir, "ec-cert.next.pem"), filepath.Join(cm.dir, "ec-key.next.pem"))
+}
+
+func (cm *certManager) generateAt(certPath, keyPath string) (certEntry, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return certEntry{}, fmt.Errorf("ecdsa key: %w", err)
@@ -357,9 +414,6 @@ func (cm *certManager) generate() (certEntry, error) {
 	}
 
 	fp := sha256.Sum256(der)
-
-	certPath := filepath.Join(cm.dir, "ec-cert.pem")
-	keyPath := filepath.Join(cm.dir, "ec-key.pem")
 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {

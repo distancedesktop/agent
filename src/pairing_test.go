@@ -360,9 +360,8 @@ func TestAddDeviceFailsWhenRevocationLedgerIsInvalid(t *testing.T) {
 	}
 }
 
-func TestAuthChallengeStoreErrorIsNotRevocation(t *testing.T) {
+func TestPairedDeviceLookupStoreErrorIsNotRevocation(t *testing.T) {
 	svc, dir := newTestPairingService(t)
-	srv := startPairingHTTPServer(t, svc)
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -374,12 +373,10 @@ func TestAuthChallengeStoreErrorIsNotRevocation(t *testing.T) {
 	if err := os.WriteFile(deviceStorePath(dir), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rsp, _ := postJSON(t, srv.Client(), srv.URL+"/auth/v1/challenge", authChallengeRequest{DeviceID: device.DeviceID}, nil)
-	if rsp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("store error status = %d, want %d", rsp.StatusCode, http.StatusServiceUnavailable)
+	if _, _, ok, err := svc.store.lookupDevice(device.DeviceID); err == nil || ok {
+		t.Fatalf("lookupDevice with corrupt store: ok=%v err=%v, want store error", ok, err)
 	}
 }
-
 func TestReplacedPairingWindowInvalidatesOldSessions(t *testing.T) {
 	svc, dir := newTestPairingService(t)
 	srv := startPairingHTTPServer(t, svc)
@@ -516,55 +513,5 @@ func TestDeviceNameTerminalControlsAreSanitized(t *testing.T) {
 	}
 	if len(devices) != 1 || strings.ContainsAny(devices[0].Name, "\n\r\x1b") {
 		t.Fatalf("listed device name retains terminal controls: %+v", devices)
-	}
-}
-
-func TestAuthResponseSurvivesCertificateRotation(t *testing.T) {
-	dir := t.TempDir()
-	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldSPKI := bytes.Repeat([]byte{1}, sha256.Size)
-	newSPKI := bytes.Repeat([]byte{2}, sha256.Size)
-	oldCert := bytes.Repeat([]byte{3}, sha256.Size)
-	newCert := bytes.Repeat([]byte{4}, sha256.Size)
-	currentSPKI := oldSPKI
-	currentCert := oldCert
-	svc := newPairingService(dir, store, func() []byte { return currentSPKI }, func() []byte { return currentCert })
-	srv := startPairingHTTPServer(t, svc)
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := store.addDevice(pub, "rotation client")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ch authChallengeResponse
-	rsp, raw := postJSON(t, srv.Client(), srv.URL+"/auth/v1/challenge", authChallengeRequest{DeviceID: d.DeviceID}, &ch)
-	if rsp.StatusCode != http.StatusOK {
-		t.Fatalf("challenge status %d: %s", rsp.StatusCode, raw)
-	}
-	currentSPKI = newSPKI
-	currentCert = newCert
-	nonce, err := b64.DecodeString(ch.Nonce)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig := ed25519.Sign(priv, authSignMessage(nonce))
-	var out authResponse
-	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{
-		DeviceID: d.DeviceID,
-		Sig:      b64.EncodeToString(sig),
-	}, &out)
-	if rsp.StatusCode != http.StatusOK {
-		t.Fatalf("response after rotation status %d: %s", rsp.StatusCode, raw)
-	}
-	if out.Ticket == "" {
-		t.Fatal("rotated-cert auth did not return a ticket")
-	}
-	if out.SPKIHash != fmt.Sprintf("%x", newSPKI) || out.CertHash != fmt.Sprintf("%x", newCert) {
-		t.Fatalf("auth returned stale certificate hashes: %+v", out)
 	}
 }

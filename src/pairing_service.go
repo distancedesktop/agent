@@ -12,7 +12,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -25,9 +24,6 @@ import (
 const (
 	pairingSessionLifetime = 5 * time.Minute
 	maxPairingSessions     = 32
-	authChallengeLifetime  = 60 * time.Second
-	authTicketLifetime     = 60 * time.Second
-	authDomain             = "distance-auth-v1"
 )
 
 type pairingSession struct {
@@ -40,38 +36,23 @@ type pairingSession struct {
 	expires    time.Time
 }
 
-type authChallenge struct {
-	deviceID string
-	nonce    []byte
-	expires  time.Time
-}
-
-type authTicket struct {
-	deviceID string
-	expires  time.Time
-}
-
 type pairingService struct {
 	dir      string
 	store    *deviceStore
 	spkiHash func() []byte
 	certHash func() []byte
 
-	mu         sync.Mutex
-	sessions   map[string]*pairingSession
-	challenges map[string]authChallenge
-	tickets    map[string]authTicket
+	mu       sync.Mutex
+	sessions map[string]*pairingSession
 }
 
 func newPairingService(dir string, store *deviceStore, spkiHash, certHash func() []byte) *pairingService {
 	return &pairingService{
-		dir:        dir,
-		store:      store,
-		spkiHash:   spkiHash,
-		certHash:   certHash,
-		sessions:   map[string]*pairingSession{},
-		challenges: map[string]authChallenge{},
-		tickets:    map[string]authTicket{},
+		dir:      dir,
+		store:    store,
+		spkiHash: spkiHash,
+		certHash: certHash,
+		sessions: map[string]*pairingSession{},
 	}
 }
 
@@ -211,16 +192,7 @@ func (s *pairingService) cleanupLocked(now time.Time) {
 			delete(s.sessions, id)
 		}
 	}
-	for nonce, ch := range s.challenges {
-		if now.After(ch.expires) {
-			delete(s.challenges, nonce)
-		}
-	}
-	for ticket, t := range s.tickets {
-		if now.After(t.expires) {
-			delete(s.tickets, ticket)
-		}
-	}
+
 }
 
 func (s *pairingService) handlePairStart(w http.ResponseWriter, r *http.Request) {
@@ -405,219 +377,6 @@ func (s *pairingService) handlePairFinish(w http.ResponseWriter, r *http.Request
 	})
 }
 
-type authChallengeRequest struct {
-	DeviceID string `json:"device_id"`
-}
-
-type authChallengeResponse struct {
-	Nonce    string `json:"nonce"`
-	AgentSig string `json:"agent_sig"`
-}
-
-type authResponseRequest struct {
-	DeviceID string `json:"device_id"`
-	Sig      string `json:"sig"`
-}
-
-type authResponse struct {
-	Ticket   string `json:"ticket"`
-	SPKIHash string `json:"spki_hash"`
-	CertHash string `json:"cert_hash"`
-}
-
-func authSignMessage(nonce []byte) []byte {
-	msg := make([]byte, 0, len(authDomain)+len(nonce))
-	msg = append(msg, authDomain...)
-	msg = append(msg, nonce...)
-	return msg
-}
-
-func (s *pairingService) handleAuthChallenge(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var req authChallengeRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if _, _, ok, err := s.store.lookupDevice(req.DeviceID); err != nil {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "challenge", "reason", "store_unavailable")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "device store unavailable"})
-		return
-	} else if !ok {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "challenge", "reason", "unknown_device")
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown device"})
-		return
-	}
-	nonce, err := randomBytes(32)
-	if err != nil {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "challenge", "reason", "internal")
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
-		return
-	}
-	sig := ed25519.Sign(s.store.priv, authSignMessage(nonce))
-	key := b64.EncodeToString(nonce)
-	s.mu.Lock()
-	s.cleanupLocked(time.Now())
-	for key, old := range s.challenges {
-		if old.deviceID == req.DeviceID {
-			delete(s.challenges, key)
-		}
-	}
-	s.challenges[key] = authChallenge{deviceID: req.DeviceID, nonce: nonce, expires: time.Now().Add(authChallengeLifetime)}
-	s.mu.Unlock()
-	auditLog("auth_challenge_issued", "device_id", req.DeviceID)
-	writeJSON(w, http.StatusOK, authChallengeResponse{Nonce: key, AgentSig: b64.EncodeToString(sig)})
-}
-
-func (s *pairingService) handleAuthResponse(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var req authResponseRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	_, clientPub, ok, err := s.store.lookupDevice(req.DeviceID)
-	if err != nil {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "store_unavailable")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "device store unavailable"})
-		return
-	}
-	if !ok {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "unknown_device")
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown device"})
-		return
-	}
-	sig, err := decodeB64Field(req.Sig, ed25519.SignatureSize)
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "bad_signature")
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
-		return
-	}
-	// The response only carries device_id and sig in the shared spec, so the
-	// nonce is implicit: a device may have one outstanding challenge at a time.
-	s.mu.Lock()
-	s.cleanupLocked(time.Now())
-	var ch authChallenge
-	var chKey string
-	found := false
-	for key, candidate := range s.challenges {
-		if candidate.deviceID == req.DeviceID {
-			ch = candidate
-			chKey = key
-			found = true
-			break
-		}
-	}
-	if found {
-		delete(s.challenges, chKey)
-	}
-	s.mu.Unlock()
-	if !found {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "no_challenge")
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
-		return
-	}
-	if !ed25519.Verify(clientPub, authSignMessage(ch.nonce), sig) {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "bad_signature")
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "auth failed"})
-		return
-	}
-	spki := s.spkiHash()
-	certHash := s.certHash()
-	if len(spki) != sha256.Size || len(certHash) != sha256.Size {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "internal")
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
-		return
-	}
-	ticket, err := randomB64(32)
-	if err != nil {
-		auditLog("auth_challenge_fail", "device_id", req.DeviceID, "stage", "response", "reason", "internal")
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth failed"})
-		return
-	}
-	s.mu.Lock()
-	s.tickets[ticket] = authTicket{deviceID: req.DeviceID, expires: time.Now().Add(authTicketLifetime)}
-	s.mu.Unlock()
-	s.store.touchDevice(req.DeviceID)
-	auditLog("auth_challenge_pass", "device_id", req.DeviceID)
-	writeJSON(w, http.StatusOK, authResponse{
-		Ticket:   ticket,
-		SPKIHash: fmt.Sprintf("%x", spki),
-		CertHash: fmt.Sprintf("%x", certHash),
-	})
-}
-
-func (s *pairingService) sessionKeysForDevice(deviceID string) ([][]byte, bool) {
-	d, _, ok, err := s.store.lookupDevice(deviceID)
-	if err != nil || !ok {
-		return nil, false
-	}
-	encoded := append([]string(nil), d.SessionKeys...)
-	if d.SessionKey != "" && !stringSliceContains(encoded, d.SessionKey) {
-		encoded = append([]string{d.SessionKey}, encoded...)
-	}
-	keys := make([][]byte, 0, len(encoded))
-	seen := map[string]struct{}{}
-	for _, value := range encoded {
-		key, err := b64.DecodeString(value)
-		if err != nil || len(key) != 32 {
-			continue
-		}
-		if _, dup := seen[value]; dup {
-			continue
-		}
-		seen[value] = struct{}{}
-		keys = append(keys, key)
-	}
-	return keys, len(keys) > 0
-}
-
-// issueTicket mints a single-use ticket inside an already authenticated
-// channel. It is the same ticket type returned by /auth/v1/response, but does
-// not expose another unauthenticated HTTP round trip just for a transport upgrade.
-func (s *pairingService) issueTicket(deviceID string) (string, error) {
-	if _, _, ok, err := s.store.lookupDevice(deviceID); err != nil || !ok {
-		return "", errors.New("unknown device")
-	}
-	ticket, err := randomB64(32)
-	if err != nil {
-		return "", err
-	}
-	s.mu.Lock()
-	s.cleanupLocked(time.Now())
-	s.tickets[ticket] = authTicket{deviceID: deviceID, expires: time.Now().Add(authTicketLifetime)}
-	s.mu.Unlock()
-	return ticket, nil
-}
-
-// consumeTicket atomically validates and consumes a single-use ticket.
-// The device must still be paired when the ticket is presented; revocation
-// invalidates even unexpired tickets that have not been used yet.
-func (s *pairingService) consumeTicket(ticket string) (string, bool) {
-	if ticket == "" {
-		return "", false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cleanupLocked(time.Now())
-	t, ok := s.tickets[ticket]
-	if !ok || time.Now().After(t.expires) {
-		return "", false
-	}
-	if _, _, ok, err := s.store.lookupDevice(t.deviceID); err != nil {
-		return "", false
-	} else if !ok {
-		delete(s.tickets, ticket)
-		return "", false
-	}
-	delete(s.tickets, ticket)
-	return t.deviceID, true
-}
-
 // registerPairingRoutes exposes only the PAKE pairing exchange. It is safe on
 // the plaintext port because the pin-derived PAKE session encrypts the identity
 // exchange and never issues a bearer ticket.
@@ -626,12 +385,11 @@ func (s *pairingService) registerPairingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/pair/v1/finish", s.handlePairFinish)
 }
 
-// registerRoutes additionally exposes the legacy ticket-issuing device-auth
-// flow. Those routes must stay on HTTPS: their ticket is a bearer credential.
+// registerRoutes exposes the application authentication surface. In relay
+// protocol v1 pairing is the only application authorization mechanism; the
+// legacy ticket-issuing endpoints are intentionally not registered.
 func (s *pairingService) registerRoutes(mux *http.ServeMux) {
 	s.registerPairingRoutes(mux)
-	mux.HandleFunc("/auth/v1/challenge", s.handleAuthChallenge)
-	mux.HandleFunc("/auth/v1/response", s.handleAuthResponse)
 }
 
 func spkiHashFromCertDER(der []byte) ([]byte, error) {
@@ -654,6 +412,13 @@ func staticCertHash(der []byte) func() []byte {
 	return func() []byte {
 		h := sha256.Sum256(der)
 		return h[:]
+	}
+}
+
+func certManagerNextCertHash(cm *certManager) func() []byte {
+	return func() []byte {
+		fp := cm.NextFingerprint()
+		return append([]byte(nil), fp...)
 	}
 }
 

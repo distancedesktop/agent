@@ -4,19 +4,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
+	"distancedesktop/agent/src/backend"
 	"distancedesktop/agent/src/input"
 
 	"github.com/okdaichi/webtransport-go"
 )
 
 type controlRequest struct {
-	Type      string `json:"type"`
-	DisplayID uint32 `json:"display_id,omitempty"`
-	FPS       int    `json:"fps,omitempty"`
-	Codec     string `json:"codec,omitempty"`
-	Bitrate   int    `json:"bitrate,omitempty"`
+	Type            string `json:"type"`
+	DisplayID       uint32 `json:"display_id,omitempty"`
+	FPS             int    `json:"fps,omitempty"`
+	Codec           string `json:"codec,omitempty"`
+	Bitrate         int    `json:"bitrate,omitempty"`
+	ClientSessionID string `json:"client_session_id,omitempty"`
+	AttemptID       string `json:"attempt_id,omitempty"`
 	input.Event
 }
 
@@ -30,21 +34,108 @@ func handleWTSessionForDevice(wtSess *webtransport.Session, deviceID string) {
 
 func handleSessionForDevice(sess sessionTransport, deviceID string) {
 	ctx := sess.Context()
-
-	sub := &subscriber{sess: sess, deviceID: deviceID}
-	registerDeviceSession(sub)
-	defer unregisterDeviceSession(sub)
-
 	remote := sess.RemoteAddr()
 	log.Printf("session start from %s", remote)
 
 	ctrl, err := sess.AcceptControl()
 	if err != nil {
-		log.Printf("session %s: accept control: %v", remote, err)
+		log.Printf("session %s: accept control/e2e handshake: %v", remote, err)
+		_ = sess.CloseWithError(0, "e2e authentication failed")
 		return
 	}
-	sub.ctrl = ctrl
-	log.Printf("session %s: control channel accepted", remote)
+	meta := sess.E2EMetadata()
+	if deviceID == "" {
+		deviceID = meta.DeviceID
+	}
+	sub := &subscriber{sess: sess, deviceID: deviceID, ctrl: ctrl}
+	registerDeviceSession(sub)
+	defer unregisterDeviceSession(sub)
+	log.Printf("session %s: authenticated control channel accepted device=%s attempt=%s", remote, deviceID, meta.AttemptID)
+
+	defer func() {
+		stateMu.Lock()
+		leaveStream(sub)
+		stateMu.Unlock()
+		if sub.video != nil {
+			sub.video.Close()
+			sub.video = nil
+		}
+		ctrl.Close()
+		log.Printf("session %s: closed", remote)
+	}()
+
+	// Attempt selection is the first application control message. Until it is
+	// committed, this attempt must not subscribe to media, accept input, or
+	// allocate the exclusive streaming slot. Handshaked but unselected attempts
+	// expire after five seconds.
+	selectedCh := make(chan struct{})
+	var selectedOnce sync.Once
+	closeSelected := func() { selectedOnce.Do(func() { close(selectedCh) }) }
+	expireTimer := time.AfterFunc(5*time.Second, func() {
+		select {
+		case <-selectedCh:
+			return
+		default:
+			log.Printf("session %s: unselected attempt %s expired", remote, meta.AttemptID)
+			_ = sess.CloseWithError(0, "attempt selection expired")
+		}
+	})
+	defer expireTimer.Stop()
+	defer closeSelected()
+	defer releaseAttemptSelection(meta, sub)
+
+	type msgResult struct {
+		data []byte
+		err  error
+	}
+	readSelection := make(chan msgResult, 1)
+	go func() {
+		data, err := ctrl.ReadMessage()
+		readSelection <- msgResult{data: data, err: err}
+	}()
+	var selection struct {
+		Type            string `json:"type"`
+		ClientSessionID string `json:"client_session_id"`
+		AttemptID       string `json:"attempt_id"`
+	}
+	select {
+	case res := <-readSelection:
+		if res.err != nil {
+			log.Printf("session %s: select-attempt read: %v", remote, res.err)
+			return
+		}
+		if err := json.Unmarshal(res.data, &selection); err != nil {
+			log.Printf("session %s: select-attempt decode: %v", remote, err)
+			return
+		}
+	case <-ctx.Done():
+		return
+	}
+	result := attemptSelectionInvalid
+	if selection.Type == "select-attempt" {
+		result = commitAttemptSelection(meta, selection.ClientSessionID, selection.AttemptID, sub)
+	}
+	switch result {
+	case attemptSelected, attemptSelectionDuplicate:
+		expireTimer.Stop()
+		closeSelected()
+		sendControlMsg(sub, map[string]string{
+			"type":              "selected",
+			"client_session_id": selection.ClientSessionID,
+			"attempt_id":        selection.AttemptID,
+		})
+		log.Printf("session %s: selected attempt %s", remote, selection.AttemptID)
+	case attemptSelectionConflict:
+		log.Printf("session %s: discarded sibling selection attempt=%s", remote, selection.AttemptID)
+		sendControlMsg(sub, map[string]string{"type": "error", "message": "attempt not selected"})
+		_ = sess.CloseWithError(0, "attempt not selected")
+		return
+	default:
+		log.Printf("session %s: invalid first application message; want select-attempt", remote)
+		sendControlMsg(sub, map[string]string{"type": "error", "message": "select-attempt required"})
+		_ = sess.CloseWithError(0, "select-attempt required")
+		return
+	}
 
 	stateMu.Lock()
 	if state != nil {
@@ -55,14 +146,6 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 	}
 	stateMu.Unlock()
 
-	defer func() {
-		ctrl.Close()
-		stateMu.Lock()
-		leaveStream(sub)
-		stateMu.Unlock()
-		log.Printf("session %s: closed", remote)
-	}()
-
 	if displays, err := listDisplays(); err != nil {
 		log.Printf("session %s: list-displays error: %v", remote, err)
 	} else {
@@ -71,10 +154,6 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 	}
 
 	log.Printf("session %s: entering control loop", remote)
-	type msgResult struct {
-		data []byte
-		err  error
-	}
 	msgCh := make(chan msgResult, 8)
 	go func() {
 		for {
@@ -106,6 +185,18 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 
 		if req.Type != "input" {
 			log.Printf("session %s: received %s (display=%d fps=%d codec=%s bitrate=%d)", remote, req.Type, req.DisplayID, req.FPS, req.Codec, req.Bitrate)
+		}
+
+		// If the selected acknowledgement was lost, the client may retransmit
+		// the identical selection on this same authenticated channel. It is an
+		// idempotent session-setup message, not an unknown application message.
+		if req.Type == "select-attempt" && req.ClientSessionID == meta.ClientSessionID && req.AttemptID == meta.AttemptID {
+			sendControlMsg(sub, map[string]string{
+				"type":              "selected",
+				"client_session_id": req.ClientSessionID,
+				"attempt_id":        req.AttemptID,
+			})
+			continue
 		}
 
 		switch req.Type {
@@ -157,6 +248,15 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 			stateMu.Unlock()
 			sendControlMsg(sub, map[string]string{"type": "stopped"})
 
+		case "request-keyframe":
+			stateMu.Lock()
+			if state != nil && state.stream != nil {
+				if kr, ok := state.stream.(backend.KeyframeRequester); ok {
+					kr.RequestKeyframe()
+				}
+			}
+			stateMu.Unlock()
+
 		default:
 			log.Printf("session %s: unknown message type: %s", remote, req.Type)
 			sendControlMsg(sub, map[string]string{"type": "error", "message": fmt.Sprintf("unknown type: %s", req.Type)})
@@ -176,10 +276,6 @@ func leaveStream(sub *subscriber) {
 	state.subMu.Lock()
 	_, subscribed := state.subscribers[sub]
 	delete(state.subscribers, sub)
-	if sub.video != nil {
-		sub.video.Close()
-		sub.video = nil
-	}
 	remaining := len(state.subscribers)
 	state.subMu.Unlock()
 	switch {
@@ -194,9 +290,20 @@ func leaveStream(sub *subscriber) {
 	}
 }
 
-func certRotationLoop(cm *certManager) {
+func certRotationLoop(cm *certManager, rotated ...func()) {
 	for {
 		time.Sleep(1 * time.Hour)
+		if cm.NeedsNextAdvertisement() {
+			if fp := cm.NextFingerprint(); len(fp) == 32 {
+				log.Printf("cert rotation planned, advertising next fingerprint: %x", fp)
+				for _, callback := range rotated {
+					if callback != nil {
+						callback()
+					}
+				}
+			}
+			continue
+		}
 		if !cm.NeedsRotation() {
 			continue
 		}
@@ -207,6 +314,11 @@ func certRotationLoop(cm *certManager) {
 		}
 		fpHex := fmt.Sprintf("%x", fp)
 		log.Printf("cert rotated, new fingerprint: %s", fpHex)
+		for _, callback := range rotated {
+			if callback != nil {
+				callback()
+			}
+		}
 		broadcastControlMsg(map[string]any{
 			"type":        "fingerprint-refresh",
 			"algorithm":   "sha-256",
@@ -241,6 +353,10 @@ func sendControlMsg(sub *subscriber, msg any) {
 		return
 	}
 	sub.ctrlMu.Lock()
-	_ = sub.ctrl.WriteMessage(data)
+	err = sub.ctrl.WriteMessage(data)
 	sub.ctrlMu.Unlock()
+	if err != nil {
+		log.Printf("send to %s: control write failed: %v", sub.sess.RemoteAddr(), err)
+		_ = sub.sess.CloseWithError(0, "control write failed")
+	}
 }
