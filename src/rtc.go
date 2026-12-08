@@ -16,18 +16,23 @@ type rtcDataMessage struct {
 	isString bool
 }
 
+var errRTCDataChannelClosed = errors.New("webrtc data channel closed")
+
 type rtcDataPipe struct {
 	dc           *webrtc.DataChannel
 	incoming     chan rtcDataMessage
 	open         chan struct{}
 	openOnce     sync.Once
+	closed       chan struct{}
+	closeOnce    sync.Once
 	writeMu      sync.Mutex
 	lossTolerant bool
 }
 
 func newRTCDataPipe(dc *webrtc.DataChannel, lossTolerant bool) *rtcDataPipe {
-	p := &rtcDataPipe{dc: dc, incoming: make(chan rtcDataMessage, 256), open: make(chan struct{}), lossTolerant: lossTolerant}
+	p := &rtcDataPipe{dc: dc, incoming: make(chan rtcDataMessage, 256), open: make(chan struct{}), closed: make(chan struct{}), lossTolerant: lossTolerant}
 	dc.OnOpen(func() { p.openOnce.Do(func() { close(p.open) }) })
+	dc.OnClose(func() { p.closeOnce.Do(func() { close(p.closed) }) })
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		data := append([]byte(nil), msg.Data...)
 		if p.lossTolerant {
@@ -50,6 +55,8 @@ func (p *rtcDataPipe) waitOpen(ctx context.Context) error {
 	select {
 	case <-p.open:
 		return nil
+	case <-p.closed:
+		return errRTCDataChannelClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -59,6 +66,8 @@ func (p *rtcDataPipe) read(ctx context.Context) (rtcDataMessage, error) {
 	select {
 	case msg := <-p.incoming:
 		return msg, nil
+	case <-p.closed:
+		return rtcDataMessage{}, errRTCDataChannelClosed
 	case <-ctx.Done():
 		return rtcDataMessage{}, ctx.Err()
 	}
@@ -81,8 +90,10 @@ type rtcAnswerer struct {
 	attemptID      string
 	createdAt      time.Time
 
-	iceMu      sync.Mutex
-	iceServers []webrtc.ICEServer
+	iceMu         sync.Mutex
+	iceServers    []webrtc.ICEServer
+	iceConfigured bool
+	iceMalformed  bool
 
 	pc        *webrtc.PeerConnection // protected by candidateMu
 	transport *rtcSessionTransport
@@ -123,9 +134,10 @@ func (r *rtcAnswerer) retainRelaySession(now time.Time) bool {
 	return now.Sub(r.createdAt) < 2*time.Minute
 }
 
-func (r *rtcAnswerer) setICEServers(raw []any) {
-	servers := make([]webrtc.ICEServer, 0, len(raw))
-	for _, item := range raw {
+func (r *rtcAnswerer) setICEServers(raw any) {
+	rawList, configured := raw.([]any)
+	servers := make([]webrtc.ICEServer, 0, len(rawList))
+	for _, item := range rawList {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -153,13 +165,15 @@ func (r *rtcAnswerer) setICEServers(raw []any) {
 	}
 	r.iceMu.Lock()
 	r.iceServers = servers
+	r.iceConfigured = configured
+	r.iceMalformed = configured && len(rawList) > 0 && len(servers) == 0
 	r.iceMu.Unlock()
 }
 
-func (r *rtcAnswerer) configuredICEServers() []webrtc.ICEServer {
+func (r *rtcAnswerer) configuredICEServers() ([]webrtc.ICEServer, bool, bool) {
 	r.iceMu.Lock()
 	defer r.iceMu.Unlock()
-	return append([]webrtc.ICEServer(nil), r.iceServers...)
+	return append([]webrtc.ICEServer(nil), r.iceServers...), r.iceConfigured, r.iceMalformed
 }
 
 func (r *rtcAnswerer) Close() {
@@ -198,9 +212,9 @@ func (r *relayClient) answerRTCOffer(t *relayTunnel, msg map[string]any) error {
 }
 
 func (r *rtcAnswerer) Answer(t *relayTunnel, offerSDP string) error {
-	servers := r.configuredICEServers()
-	if len(servers) == 0 {
-		return errors.New("rtc-transports did not supply ICE servers")
+	servers, configured, malformed := r.configuredICEServers()
+	if !configured || malformed {
+		return errors.New("rtc-transports did not supply valid ICE servers")
 	}
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{ICEServers: servers})
 	if err != nil {
@@ -232,6 +246,13 @@ func (r *rtcAnswerer) Answer(t *relayTunnel, offerSDP string) error {
 	}
 	transport := r.transport
 	r.candidateMu.Unlock()
+	go func() {
+		select {
+		case <-control.closed:
+			r.Close()
+		case <-ctx.Done():
+		}
+	}()
 
 	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		out := map[string]any{

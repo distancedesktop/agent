@@ -29,6 +29,21 @@ const relayAgentProtocol = "distance-relay-agent-v1"
 // start. It is a variable so tests can use a short timeout.
 var relayRegisterAckTimeout = 10 * time.Second
 
+// A tunnel must stay up this long before its disconnect proves the control
+// path healthy enough to restart the backoff schedule.
+var relayTunnelStableAfter = 30 * time.Second
+
+func nextRelayBackoff(backoff time.Duration, stable bool) time.Duration {
+	if stable {
+		return 500 * time.Millisecond
+	}
+	backoff *= 2
+	if backoff > 30*time.Second {
+		return 30 * time.Second
+	}
+	return backoff
+}
+
 type relayControlConn interface {
 	WriteJSON(any) error
 	ReadJSON() ([]byte, error)
@@ -452,6 +467,7 @@ func (r *relayClient) run(ctx context.Context) {
 				log.Printf("relay WSS tunnel: %v", err)
 			}
 		}
+		stableTunnel := false
 		if err == nil {
 			log.Printf("relay control tunnel connected using %s", transport)
 			runCtx := ctx
@@ -461,20 +477,17 @@ func (r *relayClient) run(ctx context.Context) {
 				// the preferred QUIC/WebTransport tunnel at most once every 5 minutes.
 				runCtx, cancelRun = context.WithTimeout(ctx, 5*time.Minute)
 			}
+			started := time.Now()
 			err = r.runTunnel(runCtx, conn)
+			stableTunnel = time.Since(started) >= relayTunnelStableAfter
 			if cancelRun != nil {
 				cancelRun()
 			}
 			if ctx.Err() == nil {
 				log.Printf("relay control tunnel disconnected: %v", err)
 			}
-			backoff = 500 * time.Millisecond
-		} else {
-			backoff *= 2
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
 		}
+		backoff = nextRelayBackoff(backoff, stableTunnel)
 		if ctx.Err() != nil {
 			return
 		}
@@ -781,14 +794,13 @@ func (r *relayClient) handleRTCTransports(msg map[string]any) {
 		log.Printf("rtc-transports ignored for unknown relay_session_id %q", relaySessionID)
 		return
 	}
-	ice, _ := msg["ice_servers"].([]any)
 	r.rtcMu.Lock()
 	rtc := r.rtcs[jsonString(msg["attempt_id"])]
 	if rtc == nil {
 		rtc = newRTCAnswerer(r, jsonString(msg["relay_session_id"]), jsonString(msg["attempt_id"]))
 		r.rtcs[jsonString(msg["attempt_id"])] = rtc
 	}
-	rtc.setICEServers(ice)
+	rtc.setICEServers(msg["ice_servers"])
 	r.rtcMu.Unlock()
 }
 

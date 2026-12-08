@@ -481,3 +481,25 @@ func TestCanceledRTCTransportDoesNotPinSessionMetadata(t *testing.T) {
 		t.Fatalf("closed RTC state kept: rtc=%v session=%v", rtcKept, sessionKept)
 	}
 }
+
+func TestRelayBackoffOnlyResetsAfterStableTunnel(t *testing.T) {
+	backoff := 500 * time.Millisecond
+	backoff = nextRelayBackoff(backoff, false)
+	if backoff != time.Second {
+		t.Fatalf("unstable tunnel backoff=%s want 1s", backoff)
+	}
+	backoff = nextRelayBackoff(backoff, false)
+	if backoff != 2*time.Second {
+		t.Fatalf("repeated unstable tunnel backoff=%s want 2s", backoff)
+	}
+	backoff = nextRelayBackoff(backoff, true)
+	if backoff != 500*time.Millisecond {
+		t.Fatalf("stable tunnel backoff=%s want reset", backoff)
+	}
+	for i := 0; i < 12; i++ {
+		backoff = nextRelayBackoff(backoff, false)
+	}
+	if backoff != 30*time.Second {
+		t.Fatalf("backoff cap=%s want 30s", backoff)
+	}
+}

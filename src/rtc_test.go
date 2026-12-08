@@ -104,7 +104,7 @@ func TestWebRTCAnswererDatachannelsAndE2E(t *testing.T) {
 	fakeConn := &fakeRelayControlConn{writes: make(chan map[string]any, 64), ice: make(chan map[string]any, 64)}
 	tunnel := &relayTunnel{conn: fakeConn}
 	answerer := newRTCAnswerer(nil, "rs_rtc", "attempt_rtc_test")
-	answerer.setICEServers([]any{map[string]any{"urls": []any{"stun:127.0.0.1:3478"}}})
+	answerer.setICEServers([]any{})
 	defer answerer.Close()
 
 	clientPC.OnICECandidate(func(candidate *webrtc.ICECandidate) {
@@ -217,5 +217,40 @@ func TestWebRTCAnswererDatachannelsAndE2E(t *testing.T) {
 	}
 	if selected["type"] != "selected" || selected["attempt_id"] != "attempt_rtc_test" {
 		t.Fatalf("bad WebRTC selected response: %v", selected)
+	}
+
+	if err := controlDC.Close(); err != nil {
+		t.Fatal(err)
+	}
+	answerer.candidateMu.Lock()
+	transport := answerer.transport
+	answerer.candidateMu.Unlock()
+	if transport == nil {
+		t.Fatal("answerer transport missing")
+	}
+	select {
+	case <-transport.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("closing the WebRTC control channel did not cancel the session transport")
+	}
+}
+
+func TestRTCAnswererICEConfigurationValidation(t *testing.T) {
+	missing := newRTCAnswerer(nil, "rs_missing", "attempt_missing")
+	if _, configured, _ := missing.configuredICEServers(); configured {
+		t.Fatal("missing ice_servers was treated as configured")
+	}
+
+	empty := newRTCAnswerer(nil, "rs_empty", "attempt_empty")
+	empty.setICEServers([]any{})
+	servers, configured, malformed := empty.configuredICEServers()
+	if !configured || malformed || len(servers) != 0 {
+		t.Fatalf("explicit empty ICE server list rejected: servers=%v configured=%v malformed=%v", servers, configured, malformed)
+	}
+
+	invalid := newRTCAnswerer(nil, "rs_invalid", "attempt_invalid")
+	invalid.setICEServers([]any{map[string]any{"username": "no-urls"}})
+	if _, configured, malformed = invalid.configuredICEServers(); !configured || !malformed {
+		t.Fatalf("malformed ICE server list accepted: configured=%v malformed=%v", configured, malformed)
 	}
 }
