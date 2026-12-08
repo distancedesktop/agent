@@ -82,7 +82,7 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 	})
 	defer expireTimer.Stop()
 	defer closeSelected()
-	defer releaseAttemptSelection(meta)
+	defer releaseAttemptSelection(meta, sub)
 
 	type msgResult struct {
 		data []byte
@@ -113,7 +113,7 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 	}
 	result := attemptSelectionInvalid
 	if selection.Type == "select-attempt" {
-		result = commitAttemptSelection(meta, selection.ClientSessionID, selection.AttemptID)
+		result = commitAttemptSelection(meta, selection.ClientSessionID, selection.AttemptID, sub)
 	}
 	switch result {
 	case attemptSelected, attemptSelectionDuplicate:
@@ -128,10 +128,12 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 	case attemptSelectionConflict:
 		log.Printf("session %s: discarded sibling selection attempt=%s", remote, selection.AttemptID)
 		sendControlMsg(sub, map[string]string{"type": "error", "message": "attempt not selected"})
+		_ = sess.CloseWithError(0, "attempt not selected")
 		return
 	default:
 		log.Printf("session %s: invalid first application message; want select-attempt", remote)
 		sendControlMsg(sub, map[string]string{"type": "error", "message": "select-attempt required"})
+		_ = sess.CloseWithError(0, "select-attempt required")
 		return
 	}
 

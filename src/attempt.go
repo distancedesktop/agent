@@ -9,6 +9,7 @@ type attemptGroupKey struct {
 
 type attemptGroup struct {
 	attemptID string
+	owner     *subscriber
 }
 
 var (
@@ -28,7 +29,7 @@ const (
 // commitAttemptSelection atomically commits the first valid selection for a
 // (paired device identity, client_session_id) group. Retransmitting the same
 // selection is idempotent; sibling attempts lose and are discarded.
-func commitAttemptSelection(meta e2eSessionMeta, selClientSessionID, selAttemptID string) attemptSelectionResult {
+func commitAttemptSelection(meta e2eSessionMeta, selClientSessionID, selAttemptID string, owner *subscriber) attemptSelectionResult {
 	if meta.DeviceID == "" || meta.ClientSessionID == "" || meta.AttemptID == "" {
 		return attemptSelectionInvalid
 	}
@@ -39,23 +40,23 @@ func commitAttemptSelection(meta e2eSessionMeta, selClientSessionID, selAttemptI
 	attemptGroupsMu.Lock()
 	defer attemptGroupsMu.Unlock()
 	if existing, ok := attemptGroups[key]; ok {
-		if existing.attemptID == meta.AttemptID {
+		if existing.attemptID == meta.AttemptID && existing.owner == owner {
 			return attemptSelectionDuplicate
 		}
 		return attemptSelectionConflict
 	}
-	attemptGroups[key] = attemptGroup{attemptID: meta.AttemptID}
+	attemptGroups[key] = attemptGroup{attemptID: meta.AttemptID, owner: owner}
 	return attemptSelected
 }
 
-func releaseAttemptSelection(meta e2eSessionMeta) {
+func releaseAttemptSelection(meta e2eSessionMeta, owner *subscriber) {
 	if meta.DeviceID == "" || meta.ClientSessionID == "" {
 		return
 	}
 	key := attemptGroupKey{deviceID: meta.DeviceID, clientSessionID: meta.ClientSessionID}
 	attemptGroupsMu.Lock()
 	defer attemptGroupsMu.Unlock()
-	if existing, ok := attemptGroups[key]; ok && existing.attemptID == meta.AttemptID {
+	if existing, ok := attemptGroups[key]; ok && existing.attemptID == meta.AttemptID && existing.owner == owner {
 		delete(attemptGroups, key)
 	}
 }
