@@ -142,10 +142,13 @@ type relayClient struct {
 
 	currentMu   sync.Mutex
 	currentConn relayControlConn
+
+	dialWT  func(context.Context) (relayControlConn, error)
+	dialWSS func(context.Context) (relayControlConn, error)
 }
 
 func newRelayClient(cfg *relayEnrollmentConfig, pairing *pairingService, endpoints func() []map[string]any) *relayClient {
-	return &relayClient{
+	client := &relayClient{
 		cfg:        cfg,
 		pairing:    pairing,
 		endpoints:  endpoints,
@@ -155,6 +158,9 @@ func newRelayClient(cfg *relayEnrollmentConfig, pairing *pairingService, endpoin
 		attempts:   map[string]*relayedAttempt{},
 		rtcs:       map[string]*rtcAnswerer{},
 	}
+	client.dialWT = client.connectWT
+	client.dialWSS = client.connectWSS
+	return client
 }
 
 func relayEndpointURL(base, path string, websocketScheme bool) string {
@@ -382,11 +388,14 @@ func (r *relayClient) run(ctx context.Context) {
 		var err error
 		transport := "wt"
 		if lastWTProbe.IsZero() || time.Since(lastWTProbe) >= 5*time.Minute {
-			lastWTProbe = time.Now()
 			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			conn, err = r.connectWT(dialCtx)
+			conn, err = r.dialWT(dialCtx)
 			cancel()
 			if err != nil {
+				// The cooldown applies to fallback operation after a WT dial failure.
+				// A previously established WT tunnel does not prove WT is broken, so
+				// its disconnect does not start this cooldown.
+				lastWTProbe = time.Now()
 				log.Printf("relay WT tunnel: %v", err)
 			}
 		} else {
@@ -395,7 +404,7 @@ func (r *relayClient) run(ctx context.Context) {
 		if err != nil {
 			transport = "wss"
 			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			conn, err = r.connectWSS(dialCtx)
+			conn, err = r.dialWSS(dialCtx)
 			cancel()
 			if err != nil {
 				log.Printf("relay WSS tunnel: %v", err)

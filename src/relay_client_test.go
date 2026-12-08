@@ -298,3 +298,61 @@ func TestRelayRegisterAckWaitTimesOut(t *testing.T) {
 		t.Fatalf("register-ack timeout took %s", elapsed)
 	}
 }
+
+type scriptedRelayControlConn struct {
+	reads chan error
+	ack   []byte
+}
+
+func (c *scriptedRelayControlConn) WriteJSON(any) error { return nil }
+func (c *scriptedRelayControlConn) ReadJSON() ([]byte, error) {
+	if c.ack != nil {
+		ack := c.ack
+		c.ack = nil
+		return ack, nil
+	}
+	if err, ok := <-c.reads; ok {
+		return nil, err
+	}
+	return nil, errors.New("closed")
+}
+func (c *scriptedRelayControlConn) Close() error {
+	select {
+	case c.reads <- errors.New("closed"):
+	default:
+	}
+	return nil
+}
+
+func TestEstablishedWTTunnelDropRetriesWTImmediately(t *testing.T) {
+	cfg := &relayEnrollmentConfig{BaseURL: "https://relay.example", EnrollmentToken: "ent", HostID: "host"}
+	client := newRelayClient(cfg, nil, nil)
+	ack := []byte(`{"type":"register-ack","host_id":"host","tunnel_id":"tun","heartbeat_interval_ms":15000}`)
+	var wtMu sync.Mutex
+	wtDials := 0
+	client.dialWT = func(context.Context) (relayControlConn, error) {
+		wtMu.Lock()
+		wtDials++
+		wtMu.Unlock()
+		reads := make(chan error, 2)
+		reads <- errors.New("network reset")
+		return &scriptedRelayControlConn{reads: reads, ack: append([]byte(nil), ack...)}, nil
+	}
+	client.dialWSS = func(context.Context) (relayControlConn, error) {
+		return nil, errors.New("wss unavailable")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go client.run(ctx)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		wtMu.Lock()
+		n := wtDials
+		wtMu.Unlock()
+		if n >= 2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("WT was not retried after established tunnel dropped; dials=%d", wtDials)
+}
