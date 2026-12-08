@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	e2eVersion = "distance-e2e-v1"
+	e2eVersion       = "distance-e2e-v1"
+	e2eAESBlockLimit = uint64(1) << 34
 
 	e2eLaneControl = uint32(0)
 	e2eLaneVideo   = uint32(1)
@@ -472,24 +473,45 @@ var e2eAgentPrivateKey ed25519.PrivateKey
 type e2eCrypto struct {
 	keys *e2eKeys
 
-	controlSendMu sync.Mutex
-	controlSend   uint64
-	videoSendMu   sync.Mutex
-	videoSend     uint64
-	controlRecv   uint64
-	videoRecv     uint64
-	unreliableMu  sync.Mutex
-	videoReplay   *replayWindow
+	controlSendMu     sync.Mutex
+	controlSend       uint64
+	controlSendBlocks uint64
+	videoSendMu       sync.Mutex
+	videoSend         uint64
+	videoSendBlocks   uint64
+	controlRecv       uint64
+	videoRecv         uint64
+	unreliableMu      sync.Mutex
+	videoReplay       *replayWindow
 }
 
 func newE2ECrypto(keys *e2eKeys) *e2eCrypto {
 	return &e2eCrypto{keys: keys, videoReplay: newReplayWindow()}
 }
 
+func e2eAESBlocks(payloadLen int) uint64 {
+	// Count the kind byte and ciphertext padding conservatively, plus one GCM
+	// authentication block. The record counter limit is normally reached first
+	// for control traffic; video can reach the block limit sooner.
+	return uint64((payloadLen+1+15)/16 + 1)
+}
+
+func e2eSealWithLimit(aead cipher.AEAD, lane uint32, counter uint64, usedBlocks *uint64, kind byte, payload []byte) ([]byte, error) {
+	blocks := e2eAESBlocks(len(payload))
+	if *usedBlocks+blocks >= e2eAESBlockLimit {
+		return nil, errors.New("e2e lane AES block limit reached")
+	}
+	out, err := e2eSeal(aead, lane, counter, kind, payload)
+	if err == nil {
+		*usedBlocks += blocks
+	}
+	return out, err
+}
+
 func (c *e2eCrypto) sealControl(payload []byte) ([]byte, error) {
 	c.controlSendMu.Lock()
 	defer c.controlSendMu.Unlock()
-	out, err := e2eSeal(c.keys.controlA2C, e2eLaneControl, c.controlSend, e2eKindControl, payload)
+	out, err := e2eSealWithLimit(c.keys.controlA2C, e2eLaneControl, c.controlSend, &c.controlSendBlocks, e2eKindControl, payload)
 	if err == nil {
 		c.controlSend++
 	}
@@ -499,7 +521,7 @@ func (c *e2eCrypto) sealControl(payload []byte) ([]byte, error) {
 func (c *e2eCrypto) sealVideo(payload []byte) ([]byte, error) {
 	c.videoSendMu.Lock()
 	defer c.videoSendMu.Unlock()
-	out, err := e2eSeal(c.keys.videoA2C, e2eLaneVideo, c.videoSend, e2eKindVideo, payload)
+	out, err := e2eSealWithLimit(c.keys.videoA2C, e2eLaneVideo, c.videoSend, &c.videoSendBlocks, e2eKindVideo, payload)
 	if err == nil {
 		c.videoSend++
 	}
@@ -509,7 +531,7 @@ func (c *e2eCrypto) sealVideo(payload []byte) ([]byte, error) {
 func (c *e2eCrypto) sealVideoFragment(payload []byte) ([]byte, error) {
 	c.videoSendMu.Lock()
 	defer c.videoSendMu.Unlock()
-	out, err := e2eSeal(c.keys.videoA2C, e2eLaneVideo, c.videoSend, e2eKindVideoFragment, payload)
+	out, err := e2eSealWithLimit(c.keys.videoA2C, e2eLaneVideo, c.videoSend, &c.videoSendBlocks, e2eKindVideoFragment, payload)
 	if err == nil {
 		c.videoSend++
 	}
@@ -520,7 +542,7 @@ func (c *e2eCrypto) sealEndOfLane(lane uint32) ([]byte, error) {
 	if lane == e2eLaneControl {
 		c.controlSendMu.Lock()
 		defer c.controlSendMu.Unlock()
-		out, err := e2eSeal(c.keys.controlA2C, lane, c.controlSend, e2eKindEndOfLane, nil)
+		out, err := e2eSealWithLimit(c.keys.controlA2C, lane, c.controlSend, &c.controlSendBlocks, e2eKindEndOfLane, nil)
 		if err == nil {
 			c.controlSend++
 		}
@@ -528,7 +550,7 @@ func (c *e2eCrypto) sealEndOfLane(lane uint32) ([]byte, error) {
 	}
 	c.videoSendMu.Lock()
 	defer c.videoSendMu.Unlock()
-	out, err := e2eSeal(c.keys.videoA2C, lane, c.videoSend, e2eKindEndOfLane, nil)
+	out, err := e2eSealWithLimit(c.keys.videoA2C, lane, c.videoSend, &c.videoSendBlocks, e2eKindEndOfLane, nil)
 	if err == nil {
 		c.videoSend++
 	}
