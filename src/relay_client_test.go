@@ -435,3 +435,49 @@ func TestRelaySessionMetadataSurvivesExpiryWhileRTCActive(t *testing.T) {
 		t.Fatal("abandoned relay session metadata was not expired")
 	}
 }
+
+func TestAbandonedPreOfferRTCAnswererExpires(t *testing.T) {
+	client := newRelayClient(&relayEnrollmentConfig{}, nil, nil)
+	client.sessionsMu.Lock()
+	client.sessions["rs_abandoned_rtc"] = relaySessionMeta{relaySessionID: "rs_abandoned_rtc", clientSessionID: "cs", started: time.Now().Add(-3 * time.Minute)}
+	client.sessionsMu.Unlock()
+	rtc := newRTCAnswerer(client, "rs_abandoned_rtc", "attempt_abandoned_rtc")
+	rtc.createdAt = time.Now().Add(-3 * time.Minute)
+	client.rtcMu.Lock()
+	client.rtcs["attempt_abandoned_rtc"] = rtc
+	client.rtcMu.Unlock()
+	client.handleTunnelMessage(nil, []byte(`{"type":"heartbeat-ack","sent_at_ms":1}`))
+	client.rtcMu.Lock()
+	_, rtcKept := client.rtcs["attempt_abandoned_rtc"]
+	client.rtcMu.Unlock()
+	client.sessionsMu.Lock()
+	_, sessionKept := client.sessions["rs_abandoned_rtc"]
+	client.sessionsMu.Unlock()
+	if rtcKept || sessionKept {
+		t.Fatalf("abandoned pre-offer RTC state kept: rtc=%v session=%v", rtcKept, sessionKept)
+	}
+}
+
+func TestCanceledRTCTransportDoesNotPinSessionMetadata(t *testing.T) {
+	client := newRelayClient(&relayEnrollmentConfig{}, nil, nil)
+	client.sessionsMu.Lock()
+	client.sessions["rs_closed_rtc"] = relaySessionMeta{relaySessionID: "rs_closed_rtc", clientSessionID: "cs", started: time.Now().Add(-3 * time.Minute)}
+	client.sessionsMu.Unlock()
+	rtc := newRTCAnswerer(client, "rs_closed_rtc", "attempt_closed_rtc")
+	ctx, cancel := context.WithCancel(context.Background())
+	rtc.transport = &rtcSessionTransport{ctx: ctx, cancel: cancel}
+	cancel()
+	client.rtcMu.Lock()
+	client.rtcs["attempt_closed_rtc"] = rtc
+	client.rtcMu.Unlock()
+	client.handleTunnelMessage(nil, []byte(`{"type":"heartbeat-ack","sent_at_ms":1}`))
+	client.rtcMu.Lock()
+	_, rtcKept := client.rtcs["attempt_closed_rtc"]
+	client.rtcMu.Unlock()
+	client.sessionsMu.Lock()
+	_, sessionKept := client.sessions["rs_closed_rtc"]
+	client.sessionsMu.Unlock()
+	if rtcKept || sessionKept {
+		t.Fatalf("closed RTC state kept: rtc=%v session=%v", rtcKept, sessionKept)
+	}
+}

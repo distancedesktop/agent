@@ -497,14 +497,10 @@ func jsonString(v any) string {
 func (r *relayClient) handleTunnelMessage(t *relayTunnel, raw []byte) {
 	// Relay sessions are short-lived connect intents. Bound metadata even if the
 	// relay never sends an explicit close for an abandoned intent, but keep it
-	// while an RTC answerer exists: trickle ICE can continue after the initial
-	// connect-intent lifetime.
-	activeRTCSessions := map[string]struct{}{}
-	r.rtcMu.Lock()
-	for _, rtc := range r.rtcs {
-		activeRTCSessions[rtc.relaySessionID] = struct{}{}
-	}
-	r.rtcMu.Unlock()
+	// only while a live or recently created RTC answerer can still receive
+	// trickle ICE. Expired answerers are removed here rather than pinning the
+	// metadata forever when no offer or terminal peer state ever arrives.
+	activeRTCSessions := r.pruneRTCAnswerers(time.Now())
 	r.sessionsMu.Lock()
 	for id, session := range r.sessions {
 		if time.Since(session.started) > 2*time.Minute {
@@ -738,6 +734,25 @@ func (r *relayClient) handleSessionClose(msg map[string]any) {
 		r.sessionsMu.Unlock()
 	}
 	log.Printf("relay session-close rs=%s attempt=%s reason=%s", relaySessionID, attemptID, jsonString(msg["reason"]))
+}
+
+func (r *relayClient) pruneRTCAnswerers(now time.Time) map[string]struct{} {
+	active := map[string]struct{}{}
+	closers := []*rtcAnswerer{}
+	r.rtcMu.Lock()
+	for id, rtc := range r.rtcs {
+		if rtc.retainRelaySession(now) {
+			active[rtc.relaySessionID] = struct{}{}
+			continue
+		}
+		closers = append(closers, rtc)
+		delete(r.rtcs, id)
+	}
+	r.rtcMu.Unlock()
+	for _, rtc := range closers {
+		rtc.Close()
+	}
+	return active
 }
 
 func (r *relayClient) closeRTC(attemptID, relaySessionID string) {

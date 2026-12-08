@@ -79,6 +79,7 @@ func (p *rtcDataPipe) writeBinary(data []byte) error {
 type rtcAnswerer struct {
 	relaySessionID string
 	attemptID      string
+	createdAt      time.Time
 
 	iceMu      sync.Mutex
 	iceServers []webrtc.ICEServer
@@ -92,7 +93,34 @@ type rtcAnswerer struct {
 }
 
 func newRTCAnswerer(_ *relayClient, relaySessionID, attemptID string) *rtcAnswerer {
-	return &rtcAnswerer{relaySessionID: relaySessionID, attemptID: attemptID}
+	return &rtcAnswerer{relaySessionID: relaySessionID, attemptID: attemptID, createdAt: time.Now()}
+}
+
+// retainRelaySession reports whether signaling metadata must remain available
+// for possible WebRTC trickle ICE. Pre-offer and still-connecting answerers are
+// bounded; connected or temporarily disconnected peer connections may be
+// long-lived, while terminal or canceled transports expire immediately.
+func (r *rtcAnswerer) retainRelaySession(now time.Time) bool {
+	r.candidateMu.Lock()
+	transport := r.transport
+	pc := r.pc
+	r.candidateMu.Unlock()
+	if transport != nil {
+		select {
+		case <-transport.ctx.Done():
+			return false
+		default:
+		}
+	}
+	if pc != nil {
+		switch pc.ConnectionState() {
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			return false
+		case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateDisconnected:
+			return true
+		}
+	}
+	return now.Sub(r.createdAt) < 2*time.Minute
 }
 
 func (r *rtcAnswerer) setICEServers(raw []any) {
