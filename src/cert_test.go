@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func mockTailscaleStatus(t *testing.T, status string) {
@@ -115,4 +116,41 @@ func mustReadFile(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestNextCertificateFingerprintAndPromotion(t *testing.T) {
+	dir := t.TempDir()
+	cm, err := newCertManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := append([]byte(nil), cm.ActiveFingerprint()...)
+	cm.mu.Lock()
+	cm.entries[0].NotAfter = time.Now().Add(7*24*time.Hour + 12*time.Hour)
+	cm.mu.Unlock()
+	next := cm.NextFingerprint()
+	if len(next) != 32 {
+		t.Fatal("planned rotation did not produce a next certificate fingerprint")
+	}
+	if string(next) == string(active) {
+		t.Fatal("next fingerprint equals active fingerprint")
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(filepath.Join(dir, "ec-key.next.pem")); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("next key mode/missing: fi=%v err=%v", fi, err)
+		}
+	}
+	cm.mu.Lock()
+	cm.entries[0].NotAfter = time.Now().Add(6 * 24 * time.Hour)
+	cm.mu.Unlock()
+	rotated, err := cm.Rotate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rotated) != string(next) {
+		t.Fatal("rotation did not promote the advertised next certificate")
+	}
+	if got := cm.NextFingerprint(); len(got) != 0 && string(got) == string(next) {
+		t.Fatal("promoted next certificate is still advertised as next")
+	}
 }

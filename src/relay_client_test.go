@@ -1,0 +1,248 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+func TestRelayURLOwnedRestrictsDialbackOrigins(t *testing.T) {
+	cfg := &relayEnrollmentConfig{
+		BaseURL:      "https://relay.example",
+		RelayOrigins: []string{"https://relay.example", "https://relay-backup.example:444"},
+	}
+	for _, tc := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://relay.example/v1/data/wt", true},
+		{"wss://relay.example/v1/data/ws", true},
+		{"https://relay-backup.example:444/v1/data/wt", true},
+		{"https://evil.example/v1/data/wt", false},
+		{"https://relay.example.evil.example/v1/data/wt", false},
+		{"http://relay.example/v1/data/wt", false},
+		{"", false},
+	} {
+		if got := relayURLOwned(cfg, tc.url); got != tc.want {
+			t.Errorf("relayURLOwned(%q)=%v want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestRelayWSSControlTunnelRegisterAndHeartbeat(t *testing.T) {
+	registered := make(chan map[string]any, 1)
+	heartbeat := make(chan map[string]any, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/agent-tunnel" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "test done")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		typ, raw, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText {
+			return
+		}
+		var registerMsg map[string]any
+		if json.Unmarshal(raw, &registerMsg) != nil {
+			return
+		}
+		registered <- registerMsg
+		ack, _ := json.Marshal(map[string]any{"type": "register-ack", "host_id": registerMsg["host_id"], "tunnel_id": "tun_test", "heartbeat_interval_ms": 25})
+		if err := conn.Write(ctx, websocket.MessageText, ack); err != nil {
+			return
+		}
+		typ, raw, err = conn.Read(ctx)
+		if err != nil || typ != websocket.MessageText {
+			return
+		}
+		var heartbeatMsg map[string]any
+		if json.Unmarshal(raw, &heartbeatMsg) != nil {
+			return
+		}
+		heartbeat <- heartbeatMsg
+		if heartbeatMsg["type"] == "heartbeat" {
+			reply, _ := json.Marshal(map[string]any{"type": "heartbeat-ack", "sent_at_ms": heartbeatMsg["sent_at_ms"]})
+			_ = conn.Write(ctx, websocket.MessageText, reply)
+		}
+	}))
+	defer server.Close()
+
+	cfg := &relayEnrollmentConfig{BaseURL: server.URL, EnrollmentToken: "ent_tunnel", HostID: "host_tunnel", RelayOrigins: []string{server.URL}}
+	client := newRelayClient(cfg, nil, nil)
+	client.httpClient = server.Client()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := client.connectWSS(ctx)
+	if err != nil {
+		t.Fatalf("connectWSS: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- client.runTunnel(ctx, conn) }()
+	select {
+	case msg := <-registered:
+		if msg["type"] != "agent-register" || msg["protocol"] != relayAgentProtocol || msg["enrollment_token"] != "ent_tunnel" || msg["host_id"] != "host_tunnel" {
+			t.Fatalf("bad first tunnel message: %v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no agent-register")
+	}
+	select {
+	case msg := <-heartbeat:
+		if msg["type"] != "heartbeat" || msg["tunnel_id"] != "tun_test" {
+			t.Fatalf("bad heartbeat: %v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no heartbeat")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runTunnel did not stop")
+	}
+}
+
+func TestPrepareAttemptRequiresKnownRelaySession(t *testing.T) {
+	cfg := &relayEnrollmentConfig{BaseURL: "https://relay.example", RelayOrigins: []string{"https://relay.example"}}
+	client := newRelayClient(cfg, nil, nil)
+	conn := &fakeRelayControlConn{writes: make(chan map[string]any, 1)}
+	err := client.prepareAttempt(&relayTunnel{conn: conn}, map[string]any{
+		"type":              "prepare-attempt",
+		"relay_session_id":  "rs_unknown",
+		"client_session_id": "cs_unknown",
+		"attempt_id":        "attempt_unknown",
+		"data_transport":    "wt",
+		"agent_data_url":    "https://relay.example/v1/data/wt",
+		"agent_data_token":  "adt_test",
+	})
+	if err == nil || !strings.Contains(err.Error(), "active relay session") {
+		t.Fatalf("prepareAttempt unknown session err=%v", err)
+	}
+}
+
+func TestRelayedPairingRequestPassesThroughPairingStart(t *testing.T) {
+	svc, dir := newTestPairingService(t)
+	code, _, err := createPairingWindow(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, msgA, err := newSPAKE2(code, spakeSideClient, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(pairStartRequest{PakeMsgA: b64.EncodeToString(msgA), ClientName: "relayed client"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &fakeRelayControlConn{writes: make(chan map[string]any, 1)}
+	tunnel := &relayTunnel{conn: conn}
+	client := newRelayClient(&relayEnrollmentConfig{}, svc, nil)
+	client.handleRelayedPairing(tunnel, map[string]any{
+		"type":       "pairing-request",
+		"request_id": "preq_test",
+		"method":     http.MethodPost,
+		"path":       "/pair/v1/start",
+		"body_b64":   base64.StdEncoding.EncodeToString(body),
+	})
+	var response map[string]any
+	select {
+	case response = <-conn.writes:
+	default:
+		t.Fatal("no pairing-response written")
+	}
+	if response["type"] != "pairing-response" || response["request_id"] != "preq_test" {
+		t.Fatalf("bad response envelope: %v", response)
+	}
+	if response["status"] != float64(http.StatusOK) {
+		t.Fatalf("status=%v want 200", response["status"])
+	}
+	decoded, err := base64.StdEncoding.DecodeString(jsonString(response["body_b64"]))
+	if err != nil {
+		t.Fatalf("body_b64 is not standard padded base64: %v", err)
+	}
+	var start pairStartResponse
+	if err := json.Unmarshal(decoded, &start); err != nil || start.SessionID == "" || start.PakeMsgB == "" {
+		t.Fatalf("bad pairing start body %q: %v", decoded, err)
+	}
+}
+
+func TestRelayedPairingRejectsUnknownPath(t *testing.T) {
+	svc, _ := newTestPairingService(t)
+	conn := &fakeRelayControlConn{writes: make(chan map[string]any, 1)}
+	tunnel := &relayTunnel{conn: conn}
+	client := newRelayClient(&relayEnrollmentConfig{}, svc, nil)
+	client.handleRelayedPairing(tunnel, map[string]any{
+		"request_id": "preq_bad",
+		"method":     http.MethodPost,
+		"path":       "/auth/v1/challenge",
+		"body_b64":   base64.StdEncoding.EncodeToString([]byte(`{}`)),
+	})
+	response := <-conn.writes
+	if response["status"] != float64(http.StatusNotFound) {
+		t.Fatalf("status=%v want 404", response["status"])
+	}
+	decoded, _ := base64.StdEncoding.DecodeString(jsonString(response["body_b64"]))
+	if bytes.Contains(decoded, []byte("ticket")) {
+		t.Fatalf("legacy ticket endpoint exposed through relay pairing path: %s", decoded)
+	}
+}
+
+func TestRelayRegisterMessageExactBaseline(t *testing.T) {
+	cfg := &relayEnrollmentConfig{BaseURL: "https://relay.example", EnrollmentToken: "ent_test", HostID: "host_test", Name: "workstation"}
+	client := newRelayClient(cfg, nil, func() []map[string]any {
+		return []map[string]any{{"transport": "wt", "url": "https://host.example:52020/wt", "scope": "public", "cert_sha256": "abc"}}
+	})
+	msg := client.registerMessage()
+	for key, want := range map[string]string{
+		"type":          "agent-register",
+		"protocol":      relayAgentProtocol,
+		"host_id":       "host_test",
+		"name":          "workstation",
+		"agent_version": "0.1.0",
+	} {
+		if msg[key] != want {
+			t.Errorf("%s=%v want %q", key, msg[key], want)
+		}
+	}
+	if msg["enrollment_token"] != "ent_test" {
+		t.Error("register message missing bearer enrollment_token")
+	}
+	endpoints, ok := msg["direct_endpoints"].([]map[string]any)
+	if !ok || len(endpoints) != 1 || endpoints[0]["cert_sha256"] != "abc" {
+		t.Fatalf("bad direct endpoints: %#v", msg["direct_endpoints"])
+	}
+}
+
+func TestRelayEnrollmentFileRequiresPrivateMode(t *testing.T) {
+	dir := t.TempDir()
+	path := relayEnrollmentPath(dir)
+	body := []byte(`{"base_url":"https://relay.example","enrollment_token":"ent","host_id":"host"}`)
+	if err := writePrivateFile(path, body); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := loadRelayEnrollment(dir); err != nil || cfg == nil || cfg.HostID != "host" {
+		t.Fatalf("load private enrollment: cfg=%v err=%v", cfg, err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRelayEnrollment(dir); err == nil {
+		t.Fatal("world-readable relay enrollment accepted")
+	}
+}

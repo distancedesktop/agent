@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -39,6 +40,7 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 		if err != nil {
 			return fmt.Errorf("video stream: %w", err)
 		}
+		attachVideoCrypto(videoStream, caller.ctrl)
 		state.subMu.Lock()
 		caller.video = videoStream
 		caller.needKey = true
@@ -71,6 +73,7 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 		stream.Close()
 		return fmt.Errorf("video stream: %w", err)
 	}
+	attachVideoCrypto(videoStream, caller.ctrl)
 	caller.video = videoStream
 
 	pubCtx, pubCancel := context.WithCancel(context.Background())
@@ -142,6 +145,16 @@ func publishStream(ctx context.Context, ss *streamState) {
 				sub.needKey = false
 			}
 			if err := sub.video.WriteFrame(frame); err != nil {
+				if errors.Is(err, errVideoDroppedBackpressure) {
+					// The shared WebSocket transport drops non-key video before
+					// assigning a counter. Hold this viewer until an IDR and ask the
+					// encoder for one immediately, as required by the relay spec.
+					sub.needKey = true
+					if kr, ok := ss.stream.(backend.KeyframeRequester); ok {
+						kr.RequestKeyframe()
+					}
+					continue
+				}
 				sub.video.Close()
 				delete(ss.subscribers, sub)
 			}

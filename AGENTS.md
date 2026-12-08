@@ -2,70 +2,231 @@
 
 ## captured (../captured/)
 
-Capture and encode in one process. The agent spawns it per stream (and briefly for display listing). See `../captured/README.md` for the full protocol.
+Capture and encode in one process. The agent spawns it per stream (and briefly
+for display listing). See `../captured/README.md` for the full protocol.
 
-- **Control**: JSON-RPC 2.0 lines on captured's stdin/stdout. Methods `list`, `get`, `set`, `start`, `stop`, plus a `stopped` notification. Properties are generic keys like `video.bitrate`, `video.codec`, `video.encoder`, `stats.encode_avg_ms`.
-- **Media**: encoded records on fd 3 (an inherited handle passed with `--media fd:<handle>` on Windows): `[u32 BE len][u8 type][u8 flags][u16 0][u64 BE pts µs][payload]`. Type 0 is one access unit (flag bit 0 keyframe), type 2 is a format JSON.
-- **Build**: cgo with libavcodec/libavutil/libswscale dev packages. `kms_nvidia` needs `setcap cap_sys_admin+ep` on the binary.
+- **Control**: JSON-RPC 2.0 lines on captured's stdin/stdout. Methods `list`,
+  `get`, `set`, `start`, `stop`, plus a `stopped` notification. Properties are
+  generic keys like `video.bitrate`, `video.codec`, `video.encoder`,
+  `stats.encode_avg_ms`.
+- **Media**: encoded records on fd 3 (an inherited handle passed with
+  `--media fd:<handle>` on Windows):
+  `[u32 BE len][u8 type][u8 flags][u16 0][u64 BE pts µs][payload]`. Type 0 is
+  one access unit (flag bit 0 keyframe), type 2 is a format JSON.
+- **Build**: cgo with libavcodec/libavutil/libswscale dev packages.
+  `kms_nvidia` needs `setcap cap_sys_admin+ep` on the binary.
 
-## agent (this dir)
+## agent (this directory)
 
-Spawns captured, forwards its encoded access units over an encrypted WebSocket control transport, and opportunistically upgrades that session to WebTransport/QUIC when the browser and network support it.
+The agent spawns captured, fans its encoded access units out to paired viewers,
+and injects input for the stream owner. Distance Relay Protocol v1 is implemented
+for direct LAN transports and relay-mediated operation. The agent does **not**
+embed a browser UI; operators self-host the standalone Distance client.
 
 ### Ports
 
 | Port | Transport | Purpose |
 |------|-----------|---------|
-| 52020 | UDP | WebTransport upgrade endpoint — `/wt` for JSON control + uni-stream media (QUIC over UDP) |
-| 52021 | TCP | Plaintext pairing/API endpoint plus encrypted WebSocket `/ws` for self-signed agents |
-| 52022 | TCP | HTTPS pairing API and encrypted WebSocket `/ws` (the WSS path for CA-trusted agents) |
+| 52020 | UDP | WebTransport `/wt`; QUIC control and media streams |
+| 52021 | TCP | plaintext HTTP pairing/API plus encrypted WebSocket `/ws` for direct LAN use |
+| 52022 | TCP | HTTPS pairing/API plus encrypted WebSocket `/ws` (WSS when CA-trusted) |
 
-### Protocol
+The plaintext HTTP port never carries plaintext application desktop data. It
+carries the PAKE pairing exchange, public metadata, and `distance-e2e-v1`
+handshake/ciphertext only.
 
-**Initial endpoint**: `ws://<server>:52021/ws` for a self-signed agent, or `wss://<server>:52022/ws` when the agent has a CA-trusted certificate.
+### End-to-end transport protocol
 
-The plaintext WebSocket is not plaintext application data: after pairing, client and agent use the pairing-derived HKDF key to perform a nonce-bound handshake and seal every binary WebSocket message with AES-256-GCM. Frame types inside the encrypted envelope are control JSON or binary video. A browser page served over HTTPS cannot use the plaintext `ws://` fallback because of mixed-content rules; that path is for the desktop app or an HTTP-served client.
+Every v1 application transport uses `distance-e2e-v1` before application
+traffic. Pairing is the only application authorization mechanism. There is no
+plaintext application fallback, shared viewer token, or ticket-only WebTransport
+authorization on these paths.
 
-When the encrypted WebSocket session is established, the agent returns WebTransport upgrade metadata including a single-use ticket and, for self-signed certificates, the current certificate hash. If browser WebTransport and UDP are available, the client opens `https://<server>:52020/wt?ticket=<ticket>`, pins the hash for a self-signed cert, and retires the WebSocket before streaming. If the upgrade fails, the already-established encrypted WebSocket remains the transport.
+Handshake summary:
 
-Each client then has one logical session with:
-- one control channel for JSON messages (a WebTransport bidirectional stream, or encrypted WebSocket control frames)
-- one video channel (a WebTransport server-initiated unidirectional stream, or encrypted WebSocket video frames)
+1. The client sends a `client-hello` with its paired device id, optional relay
+   `host_id`, `client_session_id`, `attempt_id`, random nonce, and ephemeral
+   X25519 public key.
+2. The agent replies with a well-formed `server-hello` even for unknown or
+   revoked devices, then authenticates the first encrypted `client-auth`
+   control record. Unknown devices fail there without allocating a desktop
+   session.
+3. Keys are transcript-bound with HKDF-SHA-256 from `X25519 shared secret ||
+   32-byte pairing session key`. Control and video use separate AES-256-GCM lane
+   keys. The agent verifies `client-auth` before sending encrypted
+   `server-auth` or any application data.
+4. Stream-oriented WT control uses `u32be` length framing. WS/WSS and WebRTC
+   use one text message per plaintext handshake message and one binary message
+   per encrypted envelope.
 
-JSON control messages (bidirectional stream):
+After authentication, the first application control message must be
+`select-attempt` with the same `client_session_id` and `attempt_id`. The first
+valid selection for `(paired device identity, client_session_id)` is committed
+atomically, `selected` is idempotent, sibling attempts are discarded, and
+unselected handshakes expire after five seconds. Media, input, and exclusive
+stream state are not allocated before selection.
+
+Control records carry exactly one JSON object. Important messages:
+
 ```json
 {"type":"list-displays"} → {"type":"displays","displays":[...]}
 {"type":"start","display_id":0,"fps":60} → {"type":"started","width":1920,"height":1080,"codec":"h264"}
 {"type":"stop"} → {"type":"stopped"}
-{"type":"stream-ended"}  // sent to the other subscribers when the owner stops or leaves
-{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}  // sent on cert rotation
+{"type":"request-keyframe"}
+{"type":"stream-ended"}
+{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}
 ```
 
-Video records use one record per access unit. On WebTransport they are written to the video unidirectional stream; on WebSocket the same record bytes are the payload of encrypted video frames:
+The agent pushes unsolicited `displays` after selection. `request-keyframe`
+maps to the backend keyframe request mechanism. Unknown types receive
+`{"type":"error","message":"unknown type: <type>"}`.
+
+Video records are the existing framed access-unit records:
 
 | Bytes | Description |
 |-------|-------------|
-| 1 | Flags; bit 0 is set when the access unit contains an IDR NAL |
-| 8 | Timestamp in milliseconds since the stream started, big-endian uint64 |
-| 4 | Access-unit payload length, big-endian uint32 |
-| N | Annex B access unit payload, including start codes |
+| 1 | flags; bit 0 means IDR/keyframe |
+| 8 | timestamp in milliseconds since stream start, big-endian uint64 |
+| 4 | access-unit payload length, big-endian uint32 |
+| N | Annex B access-unit payload, including start codes |
 
-The client may receive records split across reads and must parse each complete
-record before decoding it.
+WT and WS/WSS reliable video lanes use complete-video records. WebRTC uses
+unreliable video fragments as specified in relay spec section 12.2: at most
+1024 bytes of access-unit payload per fragment, with reassembly metadata and a
+4 MiB total-size limit.
 
-`start` also accepts optional `codec` and `bitrate`.
+WS/WSS control and video share one ordered WebSocket. The agent queues only a
+small number of video frames, drops non-key video before encryption/counter
+assignment when backpressured, holds the viewer until the next IDR, requests an
+IDR from the encoder, and does not drop control merely because video is behind.
 
-On connect the agent pushes an **unsolicited `displays`** before the client asks
-for anything. Clients must tolerate `displays` arriving unprompted.
+### Direct client connection shape
 
-Unrecognized message types are answered with
-`{"type":"error","message":"unknown type: <t>"}`. There is no `ping` handler.
+A direct client may connect to:
+
+- `https://<host>:52020/wt` for WebTransport;
+- `ws://<host>:52021/ws` for direct LAN WebSocket;
+- `wss://<host>:52022/ws` when TLS is CA-trusted or otherwise accepted.
+
+All three run the same `distance-e2e-v1` handshake, attempt selection, control
+protocol, and video framing. Direct LAN sessions do not require relay signaling.
+A client that sends a non-empty `host_id` must send the enrolled host id; an
+empty `host_id` is accepted only on direct paths.
+
+The certificate fingerprint is only a WebTransport availability hint for
+browser `serverCertificateHashes`; it is not an end-to-end trust root.
+
+### Pairing and revocation
+
+`distance-agent pair` creates a random six-digit code, prints it, and opens a
+five-minute pairing window with at most five wrong attempts. The window is
+shared through `<config dir>/pairing-window.json` (mode 0600), so the command
+works with an already-running agent using the same config dir.
+
+`POST /pair/v1/start` and `/pair/v1/finish` run SPAKE2 over edwards25519,
+exchange Ed25519 identity keys in AES-256-GCM sealed boxes, and derive the
+32-byte pairing session key used by `distance-e2e-v1`. Re-pairing the same
+browser identity through another address adds another pairing-instance key.
+
+`distance-agent devices` lists paired devices; `distance-agent unpair
+<device_id>` revokes one. Identity and device state live in `<config
+dir>/devices.json` (mode 0600). Unpairing closes active sessions for that
+device; a revoked device receives a well-formed server-hello on new attempts
+but fails key confirmation without session allocation.
+
+The old `/auth/v1/challenge` and `/auth/v1/response` ticket flow is not served
+in v1. Pairing is the only application authorization.
+
+### Relay enrollment operator flow
+
+Relay enrollment is out-of-band. The operator needs the relay base URL, an
+enrollment token, and the relay-provisioned opaque `host_id` from the relay.
+
+Recommended flow:
+
+```sh
+distance-agent enroll \
+  --relay-url https://relay.example \
+  --enrollment-token 'ent_...' \
+  --host-id 'host_...' \
+  --name 'Asher workstation'
+```
+
+This writes `<config dir>/relay.json` with mode 0600 and then exits. Restart
+the agent to connect the control tunnel. Supplying the token as a flag can
+expose it in shell history on some systems; operators who provision the file
+through configuration management may instead write the same JSON themselves
+with mode 0600:
+
+```json
+{
+  "base_url": "https://relay.example",
+  "enrollment_token": "ent_...",
+  "host_id": "host_...",
+  "name": "Asher workstation",
+  "relay_origins": ["https://relay.example"],
+  "endpoint_hints": [
+    {"transport":"wt","url":"https://host.example:52020/wt","scope":"public"}
+  ]
+}
+```
+
+Optional endpoint hints describe public or NAT-port-forwarded direct endpoints.
+Automatically discovered interfaces are advertised only as `lan` scope. WT
+endpoint metadata includes the current self-signed certificate hash when
+appropriate. Additional trusted relay origins for `prepare-attempt` dial-back
+URLs may be supplied in `relay_origins` or with repeated `--relay-origin`
+flags. Runtime flag overrides are also available as `--relay-url`,
+`--relay-enrollment-token`, `--relay-host-id`, and `--relay-name`, but the
+config file is the safer normal path.
+
+Example endpoint-hint enrollment flag (repeatable):
+
+```sh
+distance-agent enroll ... \
+  --endpoint-hint 'transport=wt,url=https://host.example:52020/wt,scope=public'
+```
+
+### Relay control tunnel and data paths
+
+When enrolled, the agent maintains one persistent outbound signaling-only
+control tunnel to `<relay>/v1/agent-tunnel`: WebTransport over QUIC preferred,
+WSS fallback. The first message is exact `agent-register` with the bearer
+`enrollment_token`, host id, version, supported transports, and direct endpoint
+metadata. The agent handles `register-ack`, sends application heartbeats at the
+advertised interval (maximum/default 15 seconds), treats three intervals without
+tunnel traffic as dead, reconnects with exponential backoff and jitter, honors
+`HTTPS_PROXY` for WSS through Go's HTTP transport, and re-probes WT at most
+once every five minutes while on fallback. Certificate rotation drops the
+tunnel so replacement registration carries updated endpoint metadata.
+
+Relayed pairing requests are passed as opaque bodies through the normal PAKE
+handlers; responses use standard padded base64 in `pairing-response`. Pairing
+window and wrong-attempt limits are shared across direct and relayed paths.
+`client_subject` in `session-start` is untrusted metadata only.
+
+`prepare-attempt` is accepted only for `wt` or `wss` data URLs whose origin is
+the enrolled relay or a configured relay origin. The agent dials that dedicated
+connection outbound with `Authorization: Bearer <agent_data_token>` and then
+runs normal `distance-e2e-v1` session handling on it. Media is never
+multiplexed over the persistent control tunnel. `session-close` closes matching
+dial-back attempts and WebRTC sessions.
+
+For WebRTC, the client is SDP offerer and the agent is answerer. The agent
+creates negotiated data channels before applying SDP: `control` id 0 ordered
+and `video` id 1 unordered/maxRetransmits 0. It uses exactly the ICE server
+list supplied by `rtc-transports`, returns `rtc-answer`, and trickles ICE both
+directions through the relay control tunnel. Distance e2e and application
+messages run inside the data channels.
+
+### Input
 
 Only the active stream owner can inject input; other viewers' input is ignored.
-Input events are not logged. Enable/disable host injection with `--input on|off`
-(default `on`). Unavailable injection returns one error per session on first input.
-Linux needs an authorized `DISPLAY`, libX11 and libXtst (XTEST); macOS needs
-Accessibility permission. Held keys/buttons are released when the stream ends.
+Input events are not logged. Enable/disable host injection with `--input
+on|off` (default `on`). Unavailable injection returns one error per session on
+first input. Linux needs an authorized `DISPLAY`, libX11 and libXtst (XTEST);
+macOS needs Accessibility permission. Held keys/buttons are released when the
+stream ends.
 
 Windows relative pointer movement is sent as an absolute `SendInput` move from
 the current cursor position, so it is pixel-exact and host pointer speed and
@@ -87,79 +248,73 @@ IntlBackslash, and all Numpad codes; these return an unsupported-key error.
 ```
 
 Mouse movement is relative. DOM buttons 0–4 are left, middle, right, back,
-forward. Wheel deltas are pixels (down positive); X11 accumulates 40 pixels
-per wheel notch. Keys use `KeyboardEvent.code`, with modifiers sent separately.
-Touch maps one contact to the active display's absolute pointer and left button;
-phases are `start`, `move`, `end`, `cancel`. Additional contacts are ignored.
+forward. Wheel deltas are pixels (down positive); X11 accumulates 40 pixels per
+wheel notch. Keys use `KeyboardEvent.code`, with modifiers sent separately.
+Touch maps one contact to the active display's absolute pointer and left
+button; phases are `start`, `move`, `end`, `cancel`. Additional contacts are
+ignored.
 
-### Pairing and authentication
-
-Every `/wt` upgrade must carry a short-lived, single-use authentication ticket
-(`/wt?ticket=<ticket>` or `Authorization: Bearer <ticket>`), or it is refused
-with 401 before any session exists. Tickets are minted inside an authenticated
-encrypted WebSocket session for the WebTransport upgrade; they are never placed
-in a plaintext WebSocket URL. The pairing identity protocol replaces the shared
-viewer token:
-
-- `distance-agent pair` creates a random 6-digit code, prints it and opens a
-  5-minute pairing window with at most 5 wrong attempts. The window is shared
-  through `<config dir>/pairing-window.json` (mode 0600), so the command works
-  with an already-running agent using the same config dir.
-- `POST /pair/v1/start` and `/pair/v1/finish` run SPAKE2 over edwards25519 and
-  exchange Ed25519 device identity keys in AES-256-GCM sealed boxes.
-- Pairing also derives a session key used by the encrypted WebSocket
-  transport. Re-pairing the same browser identity through another address adds
-  another pairing-instance key rather than invalidating the first address.
-- `POST /auth/v1/challenge` and `/auth/v1/response` are the legacy HTTPS-only
-  device-key ticket flow. They are not served on the plaintext port because
-  their ticket is a bearer credential.
-- `distance-agent devices` lists paired devices; `distance-agent unpair
-  <device_id>` revokes one. Identity and device state live in `<config
-  dir>/devices.json` (mode 0600).
-- The PAKE pairing endpoints are served on both `:52021` and `:52022`; the
-  legacy ticket-issuing endpoints remain HTTPS-only. `/api/info` advertises the
-  certificate hashes, WebTransport port and WebSocket support.
+Linux input survives X server restarts: libX11's IO error handler cannot return
+without exiting the process, so it marks the connection dead and parks its
+goroutine. Injection runs on a dedicated, replaceable worker goroutine; a dead
+injector is abandoned (never closed) and the next input event builds a fresh
+injector once the server is back.
 
 ### Origin checks
 
-WT upgrades allow any browser `Origin` by default. Pairing and tickets are
-explicit cryptographic credentials rather than ambient browser authority, and
-the standalone client is normally self-hosted on its own origin. Operators can
-opt into restrictions with one or more `--allow-origin` flags; then an empty
-`Origin`, an `Origin` matching the request `Host`, and the configured origins
-are accepted.
+WT upgrades allow any browser `Origin` by default because pairing and
+`distance-e2e-v1` are explicit cryptographic credentials rather than ambient
+browser authority, and the standalone client is normally self-hosted on its own
+origin. Operators can opt into restrictions with repeated `--allow-origin`
+flags; then an empty `Origin`, an `Origin` matching the request `Host`, and the
+configured origins are accepted.
 
-### Cert system
+### Certificate system
 
 - Self-signed ECDSA P-256 certificate, 13-day validity
-- SHA-256 fingerprint of DER-encoded cert
-- Auto-rotation: checks every hour, generates new cert if < 7 days left
-- On rotation, sends `fingerprint-refresh` to all connected clients
-- Storage: `~/.config/distancedesktop/ec-cert.pem`, `ec-key.pem`
-- No CA chain, no `security add-trusted-cert` needed
+- SHA-256 fingerprint of DER-encoded certificate
+- Auto-rotation checks hourly and rotates when fewer than 7 days remain
+- On rotation, sends `fingerprint-refresh` to active stream subscribers and
+  re-registers relay endpoint metadata by replacing the control tunnel
+- Storage: `<config dir>/ec-cert.pem`, `ec-key.pem`
+- `GET /fingerprint` on either HTTP port returns the current fingerprint as hex
 
-### Client connection (browser JavaScript)
-The client first opens the encrypted WebSocket endpoint, then uses the upgrade metadata returned in its encrypted `server-auth` message:
-```js
-const transport = new WebTransport(upgrade.url, {
-  serverCertificateHashes: upgrade.fingerprint ? [{
-    algorithm: "sha-256",
-    value: new Uint8Array(fingerprintBytes)
-  }] : []
-});
-await transport.ready;
-const stream = await transport.createBidirectionalStream();
+With `--cert`/`--key` there is no cert manager: no fingerprint push and no
+rotation loop. That is the reverse-proxy / publicly-trusted-cert mode.
+
+### Architecture
+
+```text
+backend.Backend { ListDisplays(ctx) ([]Display,error); StartStream(ctx, StartRequest) (Stream,error); Stream.Chunks() <-chan H264Chunk }
+  ├─ captured  — spawned captured child, capture + encode in one process
+  ├─ sunshine  — Moonlight RTSP passthrough H264 (STUB)
+  ├─ vnc       — RFB frame polling (STUB)
+  └─ rdp       — MS-RDPBCGR (STUB)
+
+authenticated session transport
+  ├─ WT: one client-initiated bidi control stream + agent-initiated uni video stream
+  ├─ WS/WSS: shared ordered socket with bounded loss-tolerant video queue
+  └─ WebRTC: ordered control data channel + unreliable unordered video data channel
 ```
-If that upgrade fails or WebTransport is unavailable, the client keeps using the encrypted WebSocket.
 
-**Note**: MoQ integration has been removed. Video uses the framed H.264 format above on either transport.
+Start sequence:
 
-### Client hosting
+1. Complete `distance-e2e-v1` and commit `select-attempt`.
+2. Client sends `start` with display, fps, codec and bitrate.
+3. Agent spawns captured with a pipe on fd 3 and starts the backend stream.
+4. Agent opens the session video lane and adds the caller as owner/subscriber.
+5. Encoded access units are framed and encrypted independently per session.
+6. Agent responds with `started`.
 
-The agent does not embed a browser UI. Self-host the standalone Distance client
-and pair it with the six-digit code; `:52022` is only the HTTPS pairing/API and
-WSS endpoint. `/api/info` exposes the current certificate fingerprint, SPKI
-hash, WebTransport port and LAN IPs.
+Stop sequence:
+
+1. A non-owner `stop` detaches only that viewer. An owner stop cancels the
+   publish context, releases held input, and closes captured's stdin.
+2. Send `stream-ended` to subscribers, close video lanes, and tear down shared
+   state.
+3. When captured dies or reports `stopped` because the display server went
+   away, the agent respawns it with backoff and holds subscribers at the next
+   keyframe instead of tearing down the stream.
 
 ### Flags
 
@@ -171,86 +326,27 @@ hash, WebTransport port and LAN IPs.
 | `--fingerprint` | Print SHA-256 fingerprint and exit |
 | `--cert cert.pem` | Custom TLS certificate (ECDSA P-256 PEM) |
 | `--key key.pem` | Custom TLS private key (ECDSA P-256 PEM) |
-| `--backend auto\|captured\|sunshine\|vnc\|rdp` | Video backend (auto probes in order captured → sunshine → vnc → rdp) |
-| `--captured "bin=...,pipeline=...,video.encoder=..."` | captured binary (default `$CAPTURED_BIN`, then `captured` on PATH) and any captured properties to set on start, except `video.codec`, which comes from the client's `start` (the viewer only decodes H.264). `pipeline` also picks which pipeline's displays are listed |
+| `--backend auto\|captured\|sunshine\|vnc\|rdp` | Video backend |
+| `--captured "bin=...,pipeline=...,video.encoder=..."` | captured binary and properties |
 | `--sunshine "addr=host:47989"` | Sunshine/Moonlight host address |
 | `--vnc "addr=host:5901"` | VNC server address |
 | `--rdp "addr=host:3389"` | RDP server address |
-| `--allow-origin <origin>` | Restrict browser `Origin` for WT upgrades (repeatable; `*` allows any). By default any origin is allowed because self-hosted clients use their own origin. |
-| `--config-dir <path>` | Agent config directory containing identity, devices, pairing window and certs |
+| `--allow-origin <origin>` | Restrict browser `Origin` for WT upgrades (repeatable; `*` allows any) |
+| `--config-dir <path>` | Agent config directory containing identity, devices, pairing window, relay enrollment and certs |
+| `--relay-url <url>` | Runtime relay base URL override |
+| `--relay-enrollment-token <token>` | Runtime relay enrollment token override (config file preferred) |
+| `--relay-host-id <id>` | Runtime relay host id override |
+| `--relay-name <name>` | Runtime host display name override |
+| `--relay-origin <origin>` | Additional trusted relay origin for data dial-back (repeatable) |
+| `--input on\|off` | Host input injection (default `on`) |
 | `--dry-run` | List displays via the selected backend and exit |
 
-### Architecture
-
-```text
-backend.Backend { ListDisplays(ctx) ([]Display,error); StartStream(ctx, StartRequest) (Stream,error); Stream.Chunks() <-chan H264Chunk }   (src/backend/backend.go)
-  ├─ captured  — spawned captured child, capture + encode in one process (src/backend/captured.go)
-  ├─ sunshine  — Moonlight RTSP passthrough H264 (STUB, src/backend/sunshine.go)
-  ├─ vnc       — RFB frame polling (STUB, src/backend/vnc.go)
-  └─ rdp       — MS-RDPBCGR (STUB, src/backend/rdp.go)
-
-activeBackend (chosen via --backend at startup):
-  └─ StartStream → Stream.Chunks() channel
-       └─ publishStream goroutine frames complete access units and writes records to every subscriber's WT uni stream
-```
-
-### Start sequence
-1. Client opens WebTransport session → opens bidirectional stream → sends `{"type":"start"}`
-2. Agent spawns captured with a pipe on fd 3 → sends JSON-RPC `start` with display, fps, codec and bitrate (plus `--captured` properties)
-3. captured replies with every property, including `video.size` and `video.active_encoder`
-4. Agent opens unidirectional stream on the caller's session → adds caller as owner + subscriber
-5. Each video record on fd 3 is one access unit; it goes straight into a framed record for every subscriber's unidirectional stream (no framer pass)
-6. Agent responds to caller with `{"type":"started","width":...,"height":...,"codec":"h264"}`
-
-### Stop sequence
-1. A non-owner's `{"type":"stop"}` only detaches that viewer; the owner's held input and injector remain active. An owner stop cancels the publish context, releases held input, and closes captured's stdin, which makes it stop and exit (killed after 2 s)
-2. Send `{"type":"stream-ended"}` to all subscribers → close all sessions
-3. Set `state = nil`
-
-When the captured child dies or reports `stopped` (e.g. the X server it
-captures went away), the agent respawns it with backoff instead of tearing
-the stream down: subscribers are held at the next keyframe, which the new
-child is asked for, and capture resumes when the display server returns.
-The stream only ends on owner stop/disconnect or the last subscriber leaving.
-
-Linux input survives X server restarts the same way: libX11's IO error
-handler cannot return without exiting the process, so it marks the
-connection dead and parks its goroutine. Injection runs on a dedicated,
-replaceable worker goroutine; a dead injector is abandoned (never closed)
-and the next input event builds a fresh injector once the server is back.
-
-### Owner disconnect
-- If the client that started the stream (the owner) sends `stop` or disconnects, the stream is torn down and the other subscribers receive `stream-ended`
-- A `stop` or disconnect from any other subscriber only closes that subscriber's video stream; the stream keeps running for the rest, unless no subscribers remain
-
-### Late joiners
-- Clients connecting while a stream is active are auto-registered as subscribers (no video until they send `start`)
-- On `start`, agent opens a unidirectional stream on their session for video and asks captured for a keyframe (`video.keyframe`), since captured only sends IDRs on request by default
-
-### Fingerprint refresh flow
-1. Cert rotation goroutine detects < 7 days remaining
-2. Generates new ECDSA P-256 cert, saves to disk
-3. Sends `{"type":"fingerprint-refresh","algorithm":"sha-256","fingerprint":"<hex>"}` to all connected subs
-4. Client caches the new fingerprint for its next reconnect
-5. Even if the broadcast is missed, the next encrypted WebSocket handshake
-   returns the current WebTransport upgrade hash, and plaintext
-   `GET /fingerprint` on the HTTP port returns the current certificate
-   fingerprint as a hex string
-
-**Caveat:** the rotation broadcast only reaches sessions subscribed to a *live*
-stream — `broadcastControlMsg` returns early when no stream is active, and
-subscribers are only registered when a stream exists at connect time. A
-connected-but-idle client is not notified, but still receives current hashes
-when it next authenticates.
-
-**With `--cert`/`--key`** there is no cert manager: no fingerprint push and no
-rotation loop. That is the reverse-proxy / publicly-trusted-cert mode, where
-clients use WSS and WebTransport without `serverCertificateHashes`.
-
-## Dependencies
+### Dependencies
 
 - `github.com/okdaichi/webtransport-go` — WebTransport over QUIC/HTTP-3
 - `github.com/quic-go/quic-go` — QUIC transport layer
+- `github.com/coder/websocket` — WebSocket transport
+- `github.com/pion/webrtc/v4` — WebRTC data-channel answerer
 
 ## Build
 

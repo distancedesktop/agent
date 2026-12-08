@@ -94,31 +94,14 @@ func configureBackends(o backendOpts) {
 	}
 }
 
-func requestTicket(r *http.Request) string {
-	if t := r.URL.Query().Get("ticket"); t != "" {
-		return t
-	}
-	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
-		return strings.TrimSpace(h[7:])
-	}
-	return ""
-}
-
-// wtHandler upgrades /wt requests carrying a single-use authentication ticket.
+// wtHandler upgrades /wt requests. Application authorization is exclusively
+// the paired distance-e2e-v1 handshake inside the first control stream.
 func wtHandler(up *webtransport.Upgrader, auth *pairingService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		remote := r.RemoteAddr
 		log.Printf("WT upgrade request from %s", remote)
-		deviceID, allowed := "", false
-		if auth != nil {
-			deviceID, allowed = auth.consumeTicket(requestTicket(r))
-		}
-		if !allowed {
-			log.Printf("WT upgrade rejected from %s: missing or invalid authentication ticket", remote)
-			w.Header().Set("WWW-Authenticate", `Bearer realm="distance"`)
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
+		// The distance-e2e-v1 handshake inside the first control stream is the
+		// only application authentication mechanism.
 		s, err := up.Upgrade(w, r)
 		if err != nil {
 			log.Printf("WT upgrade failed from %s: %v", remote, err)
@@ -126,7 +109,7 @@ func wtHandler(up *webtransport.Upgrader, auth *pairingService) http.HandlerFunc
 			return
 		}
 		log.Printf("WT upgrade succeeded from %s", remote)
-		go handleWTSessionForDevice(s, deviceID)
+		go handleWTSessionForDevice(s, "")
 	}
 }
 
@@ -176,6 +159,12 @@ func main() {
 	var allowOrigins stringList
 	flag.Var(&allowOrigins, "allow-origin", "restrict WebTransport upgrades to this browser Origin (repeatable, e.g. https://distance.example.com); default allows any")
 	configDirOverride := flag.String("config-dir", "", "agent config directory (default ~/.config/distancedesktop)")
+	relayURL := flag.String("relay-url", "", "relay base URL (overrides relay.json; requires relay-host-id and enrollment token)")
+	relayToken := flag.String("relay-enrollment-token", "", "relay enrollment token (prefer config-dir/relay.json mode 0600)")
+	relayHostID := flag.String("relay-host-id", "", "relay-provisioned host_id")
+	relayName := flag.String("relay-name", "", "host display name advertised to the relay")
+	var relayOrigins stringList
+	flag.Var(&relayOrigins, "relay-origin", "additional trusted relay origin for prepare-attempt data URLs (repeatable)")
 	flag.Parse()
 	cfgDir := chosenConfigDir(*configDirOverride)
 	if inputMode != "on" && inputMode != "off" {
@@ -204,6 +193,7 @@ func main() {
 	var cm *certManager
 	var spkiHash func() []byte
 	var certHash func() []byte
+	var nextCertHash func() []byte
 
 	if *customCert != "" && *customKey != "" {
 		cer, err := tls.LoadX509KeyPair(*customCert, *customKey)
@@ -231,6 +221,7 @@ func main() {
 		}
 		spkiHash = certManagerSPKIHash(cm)
 		certHash = certManagerCertHash(cm)
+		nextCertHash = certManagerNextCertHash(cm)
 		tlsConfig = cm.TLSConfig()
 	}
 
@@ -243,12 +234,27 @@ func main() {
 		_, _, ok, err := devices.lookupDevice(deviceID)
 		return err == nil && ok
 	}
+	enrollment, err := loadRelayEnrollment(cfgDir)
+	if err != nil {
+		log.Fatalf("relay enrollment: %v", err)
+	}
+	enrollment = applyRelayFlagOverrides(enrollment, *relayURL, *relayToken, *relayHostID, *relayName, relayOrigins)
+	enrollmentConfigured := enrollment != nil && (enrollment.BaseURL != "" || enrollment.EnrollmentToken != "" || enrollment.HostID != "")
+	enrolledHostID := ""
+	if enrollmentConfigured {
+		if err := validateRelayEnrollment(enrollment); err != nil {
+			log.Fatalf("relay enrollment: %v", err)
+		}
+		enrolledHostID = enrollment.HostID
+	}
+	configureE2EIdentity(devices, enrolledHostID)
+
 	stopAuditWatcher := startPairingAuditWatcher(cfgDir, 250*time.Millisecond, devices)
 	defer stopAuditWatcher()
 
 	wtUpgrader := &webtransport.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			// Pairing and tickets are explicit cryptographic credentials, not ambient
+			// Pairing is an explicit cryptographic credential, not ambient
 			// browser authority. Since the agent no longer embeds the viewer, a
 			// self-hosted client is normally cross-origin; only restrict origins
 			// when the operator explicitly configures them.
@@ -271,7 +277,6 @@ func main() {
 			log.Printf("WT upgrade rejected origin %q from %s", origin, r.RemoteAddr)
 			return false
 		},
-		ApplicationProtocols: []string{"moq-lite-04"}, // kept for legacy client compat
 	}
 
 	wtServer := &webtransport.Server{
@@ -294,7 +299,7 @@ func main() {
 	wtServer.H3.Handler = wtMux
 
 	log.Printf("local IPs: %v", localIPs())
-	log.Printf("viewers must pair with `distance-agent pair` and authenticate for a ticket")
+	log.Printf("viewers must pair with `distance-agent pair`; distance-e2e-v1 authenticates every transport")
 
 	udpAddr, err := net.ResolveUDPAddr("udp", *addr)
 	if err != nil {
@@ -319,11 +324,24 @@ func main() {
 	if *httpAddr != "" {
 		go startPlaintextHTTP(*httpAddr, pairing, spkiHash, certHash, boundWTPort, cm != nil)
 	}
-	if cm != nil {
-		go certRotationLoop(cm)
-	}
 	if *webAddr != "" {
 		go startHTTPSAPI(*webAddr, tlsConfig, pairing, spkiHash, certHash, boundWTPort, cm != nil)
+	}
+
+	var relay *relayClient
+	if enrollmentConfigured {
+		endpoints := func() []map[string]any {
+			return directEndpointAdvertisements(boundWTPort, *httpAddr, *webAddr, certHash, nextCertHash, cm != nil, enrollment.EndpointHints)
+		}
+		relay = newRelayClient(enrollment, pairing, endpoints)
+		go relay.run(context.Background())
+	}
+	if cm != nil {
+		go certRotationLoop(cm, func() {
+			if relay != nil {
+				relay.CloseTunnelForReregister()
+			}
+		})
 	}
 
 	sig := make(chan os.Signal, 1)

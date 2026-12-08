@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -31,13 +32,47 @@ func runDeviceCommand(args []string) bool {
 		return false
 	}
 	cmd := args[0]
-	if cmd != "pair" && cmd != "devices" && cmd != "unpair" {
+	if cmd != "pair" && cmd != "devices" && cmd != "unpair" && cmd != "enroll" {
 		return false
 	}
 	fs := flag.NewFlagSet("distance-agent "+cmd, flag.ExitOnError)
 	dirFlag := commandConfigDir(fs)
+	var enrollURL, enrollToken, enrollHostID, enrollName string
+	var enrollOrigins, enrollHints stringList
+	if cmd == "enroll" {
+		fs.StringVar(&enrollURL, "relay-url", "", "relay base URL")
+		fs.StringVar(&enrollToken, "enrollment-token", "", "relay enrollment token")
+		fs.StringVar(&enrollHostID, "host-id", "", "relay-provisioned host_id")
+		fs.StringVar(&enrollName, "name", "", "display name")
+		fs.Var(&enrollOrigins, "relay-origin", "additional trusted relay origin (repeatable)")
+		fs.Var(&enrollHints, "endpoint-hint", "direct endpoint hint transport=wt,url=https://host:52020/wt,scope=public (repeatable)")
+	}
 	_ = fs.Parse(args[1:])
 	dir := chosenConfigDir(*dirFlag)
+	if cmd == "enroll" {
+		cfg := applyRelayFlagOverrides(nil, enrollURL, enrollToken, enrollHostID, enrollName, enrollOrigins)
+		for _, rawHint := range enrollHints {
+			parts := parseKV(rawHint)
+			hint := relayEndpointHint{Transport: parts["transport"], URL: parts["url"], Scope: parts["scope"]}
+			cfg.EndpointHints = append(cfg.EndpointHints, hint)
+		}
+		if err := validateRelayEnrollment(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+			os.Exit(2)
+		}
+		data, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+			os.Exit(1)
+		}
+		if err := writePrivateFile(relayEnrollmentPath(dir), append(data, '\n')); err != nil {
+			fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Enrolled host %s for relay %s in %s\n", cfg.HostID, cfg.BaseURL, relayEnrollmentPath(dir))
+		fmt.Println("Restart the agent to connect its relay control tunnel.")
+		return true
+	}
 	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "device store: %v\n", err)

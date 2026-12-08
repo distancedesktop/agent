@@ -2,10 +2,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -54,7 +52,7 @@ func (c *auditCapture) joined() string {
 	return strings.Join(c.lines, "\n")
 }
 
-func TestAuditLogsPairingAndAuthLifecycleWithoutSecrets(t *testing.T) {
+func TestAuditLogsPairingLifecycleWithoutSecrets(t *testing.T) {
 	dir := t.TempDir()
 	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
 	if err != nil {
@@ -85,22 +83,6 @@ func TestAuditLogsPairingAndAuthLifecycleWithoutSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	device := pairTestDevice(t, srv.Client(), srv.URL, code, "audit client")
-	var ch authChallengeResponse
-	rsp, raw := postJSON(t, srv.Client(), srv.URL+"/auth/v1/challenge", authChallengeRequest{DeviceID: device.id}, &ch)
-	if rsp.StatusCode != http.StatusOK {
-		t.Fatalf("challenge status %d: %s", rsp.StatusCode, raw)
-	}
-	nonce, err := b64.DecodeString(ch.Nonce)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig := ed25519.Sign(device.priv, authSignMessage(nonce))
-	var authOut authResponse
-	rsp, raw = postJSON(t, srv.Client(), srv.URL+"/auth/v1/response", authResponseRequest{DeviceID: device.id, Sig: b64.EncodeToString(sig)}, &authOut)
-	if rsp.StatusCode != http.StatusOK {
-		t.Fatalf("auth status %d: %s", rsp.StatusCode, raw)
-	}
-	ticket := authOut.Ticket
 	removed, err := store.removeDevice(device.id)
 	if err != nil || !removed {
 		t.Fatalf("remove device: removed=%v err=%v", removed, err)
@@ -117,8 +99,6 @@ func TestAuditLogsPairingAndAuthLifecycleWithoutSecrets(t *testing.T) {
 		"event=pairing_window_open",
 		"event=pairing_attempt_failed",
 		"event=pairing_success",
-		"event=auth_challenge_issued",
-		"event=auth_challenge_pass",
 		"event=device_unpaired",
 		"event=device_repaired",
 	} {
@@ -126,7 +106,7 @@ func TestAuditLogsPairingAndAuthLifecycleWithoutSecrets(t *testing.T) {
 			t.Fatalf("audit log missing %q:\n%s", want, logs)
 		}
 	}
-	for _, secret := range []string{code, ticket, device.name} {
+	for _, secret := range []string{code, device.name} {
 		if secret != "" && strings.Contains(logs, secret) {
 			t.Fatalf("audit log contains secret or unnecessary sensitive value %q:\n%s", secret, logs)
 		}

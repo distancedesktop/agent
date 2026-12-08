@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 )
 
 // ErrDisconnected means the injector's connection to the display server is
@@ -45,6 +46,7 @@ type Geometry struct{ X, Y, Width, Height int }
 
 type Controller struct {
 	Injector
+	mu      sync.Mutex
 	keys    map[string]bool
 	buttons map[int]bool
 	touch   *int
@@ -66,6 +68,8 @@ func (c *Controller) button(b int, down bool) error {
 }
 
 func (c *Controller) Handle(e Event, g Geometry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, v := range []float64{e.DX, e.DY, e.X, e.Y} {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return fmt.Errorf("non-finite input coordinate")
@@ -128,6 +132,8 @@ func (c *Controller) Handle(e Event, g Geometry) error {
 }
 
 func (c *Controller) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for k, down := range c.keys {
 		if down {
 			c.Key(k, false)

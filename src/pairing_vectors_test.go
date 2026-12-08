@@ -53,6 +53,15 @@ func fixedBytes(n int, start byte) []byte {
 	return out
 }
 
+const legacyAuthDomain = "distance-auth-v1"
+
+func authSignMessage(nonce []byte) []byte {
+	msg := make([]byte, 0, len(legacyAuthDomain)+len(nonce))
+	msg = append(msg, legacyAuthDomain...)
+	msg = append(msg, nonce...)
+	return msg
+}
+
 func computePairingVector(t *testing.T) pairingVectorFile {
 	t.Helper()
 	clientRandom := fixedBytes(64, 0x10)

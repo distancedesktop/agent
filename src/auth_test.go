@@ -1,19 +1,13 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
-	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"testing"
 	"time"
 
@@ -23,8 +17,6 @@ import (
 
 	"distancedesktop/agent/src/backend"
 )
-
-const testTicket = "test-auth-ticket-0123456789"
 
 // fakeBackend streams a repeating SPS/PPS/IDR access unit until closed.
 type fakeBackend struct{}
@@ -77,38 +69,21 @@ func (s *fakeStream) Close() error {
 	return nil
 }
 
-// startTestAgent serves the real /wt handler on a random UDP port and returns
-// its base URL. One valid single-use ticket is pre-issued to a paired device.
-func startTestAgent(t *testing.T) string {
+// startAuthTestAgent serves the real /wt handler on a random UDP port. The
+// upgrade itself is unauthenticated; distance-e2e-v1 inside the first control
+// stream is the authentication boundary.
+func startAuthTestAgent(t *testing.T) (string, ed25519.PublicKey, *deviceStore) {
 	t.Helper()
+	prevBackend := activeBackend
 	activeBackend = fakeBackend{}
-	dir := t.TempDir()
-	cm, err := newCertManager(dir)
+	cm, err := newCertManager(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := loadOrCreateDeviceStore(deviceStorePath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	device, err := store.addDevice(pub, "wt test client")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spki := bytes.Repeat([]byte{7}, sha256.Size)
-	certHash := bytes.Repeat([]byte{8}, sha256.Size)
-	pairing := newPairingService(dir, store, func() []byte { return spki }, func() []byte { return certHash })
-	pairing.mu.Lock()
-	pairing.tickets[testTicket] = authTicket{deviceID: device.DeviceID, expires: time.Now().Add(time.Minute)}
-	pairing.mu.Unlock()
-
+	store, agentPub := makeE2ETestStore(t)
 	up := &webtransport.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/wt", wtHandler(up, pairing))
+	mux.HandleFunc("/wt", wtHandler(up, nil))
 	srv := &webtransport.Server{H3: &http3.Server{
 		TLSConfig:  cm.TLSConfig(),
 		QUICConfig: &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
@@ -125,8 +100,9 @@ func startTestAgent(t *testing.T) string {
 		stateMu.Unlock()
 		srv.Close()
 		conn.Close()
+		activeBackend = prevBackend
 	})
-	return "https://" + conn.LocalAddr().String() + "/wt"
+	return "https://" + conn.LocalAddr().String() + "/wt", agentPub, store
 }
 
 func dial(t *testing.T, ctx context.Context, rawURL string, hdr http.Header) (*http.Response, *webtransport.Session, error) {
@@ -136,98 +112,120 @@ func dial(t *testing.T, ctx context.Context, rawURL string, hdr http.Header) (*h
 	return d.Dial(ctx, rawURL, hdr)
 }
 
-func TestUnauthenticatedViewerRejected(t *testing.T) {
-	base := startTestAgent(t)
+func dialWTE2E(t *testing.T, rawURL string, client *e2eTestClient) (*webtransport.Session, *webtransport.Stream) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}}}
+	t.Cleanup(func() { d.Close() })
+	_, sess, err := d.Dial(ctx, rawURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	ctrl, err := sess.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeU32Frame(ctrl, client.clientHelloRaw); err != nil {
+		t.Fatal(err)
+	}
+	serverHello, err := readU32Frame(ctrl, e2eMaxHandshake)
+	if err != nil {
+		t.Fatalf("read server hello: %v", err)
+	}
+	clientAuth := client.finishHandshake(serverHello)
+	if err := writeU32Frame(ctrl, clientAuth); err != nil {
+		t.Fatal(err)
+	}
+	return sess, ctrl
+}
 
-	for name, tc := range map[string]struct {
-		url string
-		hdr http.Header
-	}{
-		"no ticket":    {base, nil},
-		"wrong ticket": {base + "?ticket=" + url.QueryEscape(testTicket+"x"), nil},
-		"empty ticket": {base + "?ticket=", nil},
-		"wrong bearer": {base, http.Header{"Authorization": {"Bearer nope"}}},
-		"legacy token": {base + "?token=" + url.QueryEscape(testTicket), nil},
-	} {
-		t.Run(name, func(t *testing.T) {
-			rsp, sess, err := dial(t, ctx, tc.url, tc.hdr)
-			if err == nil {
-				sess.CloseWithError(0, "")
-				t.Fatal("upgrade succeeded without a valid authentication ticket")
-			}
-			if rsp == nil || rsp.StatusCode != http.StatusUnauthorized {
-				t.Fatalf("want 401, got rsp=%v err=%v", rsp, err)
-			}
-			if got := rsp.Header.Get("WWW-Authenticate"); got != `Bearer realm="distance"` {
-				t.Fatalf("want Bearer challenge, got %q", got)
-			}
-		})
+func TestWTUnknownDeviceFailsAtClientAuth(t *testing.T) {
+	base, agentPub, _ := startAuthTestAgent(t)
+	pairingKey := make([]byte, 32)
+	client := newE2ETestClient(t, agentPub, pairingKey, "cs_unknown", "attempt_unknown")
+	sess, ctrl := dialWTE2E(t, base, client)
+	defer sess.CloseWithError(0, "")
+	// The server-hello was well-formed; failure happens only after client-auth.
+	_ = ctrl.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if serverAuth, err := readU32Frame(ctrl, e2eMaxHandshake+32); err == nil {
+		t.Fatalf("unknown device received server-auth: %x", serverAuth)
 	}
 }
 
-func TestAuthenticatedViewerStreams(t *testing.T) {
-	for name := range map[string]struct{}{"query ticket": {}, "bearer ticket": {}} {
-		t.Run(name, func(t *testing.T) {
-			base := startTestAgent(t)
-			tcURL := base + "?ticket=" + url.QueryEscape(testTicket)
-			var hdr http.Header
-			if name == "bearer ticket" {
-				tcURL = base
-				hdr = http.Header{"Authorization": {"Bearer " + testTicket}}
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			rsp, sess, err := dial(t, ctx, tcURL, hdr)
-			if err != nil {
-				t.Fatalf("dial: rsp=%v err=%v", rsp, err)
-			}
-			defer sess.CloseWithError(0, "")
+func startSelectedWTSession(t *testing.T, base string, client *e2eTestClient) (*webtransport.Session, *webtransport.Stream) {
+	t.Helper()
+	sess, ctrl := dialWTE2E(t, base, client)
+	serverAuth, err := readU32Frame(ctrl, e2eMaxHandshake+32)
+	if err != nil {
+		t.Fatalf("read server auth: %v", err)
+	}
+	client.verifyServerAuth(serverAuth)
+	if err := writeU32Frame(ctrl, client.sealControl(client.selectionPayload())); err != nil {
+		t.Fatal(err)
+	}
+	return sess, ctrl
+}
 
-			ctrl, err := sess.OpenStreamSync(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := ctrl.Write([]byte(`{"type":"start","display_id":0}` + "\n")); err != nil {
-				t.Fatal(err)
-			}
-			deadline, _ := ctx.Deadline()
-			ctrl.SetReadDeadline(deadline)
-			msgs := bufio.NewScanner(ctrl)
-			var started bool
-			for !started && msgs.Scan() {
-				var m struct{ Type string }
-				if err := json.Unmarshal(msgs.Bytes(), &m); err != nil {
-					t.Fatalf("bad control message %q: %v", msgs.Text(), err)
-				}
-				started = m.Type == "started"
-			}
-			if !started {
-				t.Fatalf("no started message: %v", msgs.Err())
-			}
+func readWTControlJSON(t *testing.T, ctrl *webtransport.Stream, client *e2eTestClient) map[string]any {
+	t.Helper()
+	envelope, err := readU32Frame(ctrl, e2eMaxPlaintext+32)
+	if err != nil {
+		t.Fatalf("read control: %v", err)
+	}
+	payload := client.openControl(envelope)
+	var msg map[string]any
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		t.Fatalf("control JSON %s: %v", payload, err)
+	}
+	return msg
+}
 
-			video, err := sess.AcceptUniStream(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			video.SetReadDeadline(deadline)
-			var recordHdr [13]byte
-			if _, err := io.ReadFull(video, recordHdr[:]); err != nil {
-				t.Fatalf("read video record: %v", err)
-			}
-			n := binary.BigEndian.Uint32(recordHdr[9:])
-			payload := make([]byte, n)
-			if _, err := io.ReadFull(video, payload); err != nil {
-				t.Fatalf("read video payload: %v", err)
-			}
-			if recordHdr[0]&1 == 0 || !keyframe(payload) {
-				t.Fatalf("expected a keyframe record, got flags=%#x payload=%x", recordHdr[0], payload)
-			}
+func TestWTPairedViewerStreams(t *testing.T) {
+	base, agentPub, store := startAuthTestAgent(t)
+	pairingKey := make([]byte, 32)
+	for i := range pairingKey {
+		pairingKey[i] = byte(i + 3)
+	}
+	client := newE2ETestClient(t, agentPub, pairingKey, "cs_wt_auth", "attempt_wt_auth")
+	addE2ETestDevice(t, store, client)
+	sess, ctrl := startSelectedWTSession(t, base, client)
+	defer sess.CloseWithError(0, "")
 
-			stateMu.Lock()
-			teardown()
-			stateMu.Unlock()
-		})
+	msg := readWTControlJSON(t, ctrl, client)
+	if msg["type"] != "selected" {
+		t.Fatalf("got %v, want selected", msg)
+	}
+	msg = readWTControlJSON(t, ctrl, client)
+	if msg["type"] != "displays" {
+		t.Fatalf("got %v, want displays", msg)
+	}
+	startPayload := []byte(`{"type":"start","display_id":0}`)
+	if err := writeU32Frame(ctrl, client.sealControl(startPayload)); err != nil {
+		t.Fatal(err)
+	}
+	msg = readWTControlJSON(t, ctrl, client)
+	if msg["type"] != "started" {
+		t.Fatalf("got %v, want started", msg)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	video, err := sess.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = video.SetReadDeadline(time.Now().Add(3 * time.Second))
+	envelope, err := readU32Frame(video, e2eMaxPlaintext+32)
+	if err != nil {
+		t.Fatalf("read video envelope: %v", err)
+	}
+	record := client.openVideo(envelope)
+	if len(record) < 13 {
+		t.Fatalf("short video record %d", len(record))
+	}
+	n := binary.BigEndian.Uint32(record[9:13])
+	if int(n) != len(record)-13 || record[0]&1 == 0 || !keyframe(record[13:]) {
+		t.Fatalf("expected keyframe record flags=%#x len=%d payloadlen=%d", record[0], len(record), n)
 	}
 }
