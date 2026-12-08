@@ -56,6 +56,10 @@ func handleSessionForDevice(sess sessionTransport, deviceID string) {
 		stateMu.Lock()
 		leaveStream(sub)
 		stateMu.Unlock()
+		if sub.video != nil {
+			sub.video.Close()
+			sub.video = nil
+		}
 		ctrl.Close()
 		log.Printf("session %s: closed", remote)
 	}()
@@ -270,10 +274,6 @@ func leaveStream(sub *subscriber) {
 	state.subMu.Lock()
 	_, subscribed := state.subscribers[sub]
 	delete(state.subscribers, sub)
-	if sub.video != nil {
-		sub.video.Close()
-		sub.video = nil
-	}
 	remaining := len(state.subscribers)
 	state.subMu.Unlock()
 	switch {

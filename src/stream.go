@@ -36,11 +36,10 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 
 	if state != nil {
 		log.Printf("startStream: late-join, attaching to existing stream")
-		videoStream, err := caller.sess.OpenVideoStream()
+		videoStream, err := videoStreamForSubscriber(caller)
 		if err != nil {
 			return fmt.Errorf("video stream: %w", err)
 		}
-		attachVideoCrypto(videoStream, caller.ctrl)
 		state.subMu.Lock()
 		caller.video = videoStream
 		caller.needKey = true
@@ -68,12 +67,11 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 	}
 	log.Printf("backend %s: stream started %dx%d @ %dfps", b.Name(), stream.Width(), stream.Height(), stream.FPS())
 
-	videoStream, err := caller.sess.OpenVideoStream()
+	videoStream, err := videoStreamForSubscriber(caller)
 	if err != nil {
 		stream.Close()
 		return fmt.Errorf("video stream: %w", err)
 	}
-	attachVideoCrypto(videoStream, caller.ctrl)
 	caller.video = videoStream
 
 	pubCtx, pubCancel := context.WithCancel(context.Background())
@@ -98,6 +96,22 @@ func startStream(displayID, fps int, codec string, bitrate int, caller *subscrib
 	go publishStream(pubCtx, state)
 
 	return nil
+}
+
+// videoStreamForSubscriber returns the session's single video lane, opening it
+// on first use. A stop/end of capture does not end the lane; it remains
+// available for a later start in the same end-to-end session.
+func videoStreamForSubscriber(sub *subscriber) (videoFrameWriter, error) {
+	if sub.video != nil {
+		return sub.video, nil
+	}
+	videoStream, err := sub.sess.OpenVideoStream()
+	if err != nil {
+		return nil, err
+	}
+	attachVideoCrypto(videoStream, sub.ctrl)
+	sub.video = videoStream
+	return videoStream, nil
 }
 
 func displayGeometry(b backend.Backend, displayID int) input.Geometry {
@@ -155,8 +169,11 @@ func publishStream(ctx context.Context, ss *streamState) {
 					}
 					continue
 				}
-				sub.video.Close()
 				delete(ss.subscribers, sub)
+				// A reliable video lane cannot recover after a failed or partial write:
+				// its exact-next counter sequence is broken. End the whole session
+				// rather than silently opening a second lane.
+				_ = sub.sess.CloseWithError(0, "video lane write failed")
 			}
 		}
 	}
@@ -241,9 +258,6 @@ func teardown() {
 	subCount := len(ss.subscribers)
 	for sub := range ss.subscribers {
 		sendControlMsg(sub, map[string]string{"type": "stream-ended"})
-		if sub.video != nil {
-			sub.video.Close()
-		}
 	}
 	log.Printf("teardown: closed %d subscriber(s)", subCount)
 	ss.subscribers = nil

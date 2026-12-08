@@ -19,6 +19,12 @@ import (
 
 var errVideoDroppedBackpressure = errors.New("video dropped by websocket backpressure")
 
+type wsVideoQueueItem struct {
+	frame []byte
+	end   bool
+	done  chan error
+}
+
 func wsJSON(v any) []byte {
 	data, _ := json.Marshal(v)
 	return data
@@ -62,12 +68,13 @@ type wsSessionTransport struct {
 	remote string
 	meta   e2eSessionMeta
 
-	writeMu    sync.Mutex
-	videoQueue chan []byte
-	videoOnce  sync.Once
-	videoDone  chan struct{}
-	videoErrMu sync.Mutex
-	videoErr   error
+	writeMu        sync.Mutex
+	videoQueue     chan wsVideoQueueItem
+	videoOnce      sync.Once
+	videoDone      chan struct{}
+	videoCloseOnce sync.Once
+	videoErrMu     sync.Mutex
+	videoErr       error
 }
 
 func (s *wsSessionTransport) Context() context.Context { return s.ctx }
@@ -118,15 +125,30 @@ func (s *wsSessionTransport) getVideoErr() error {
 func (s *wsSessionTransport) videoWriterLoop() {
 	for {
 		select {
-		case frame := <-s.videoQueue:
+		case item := <-s.videoQueue:
 			if s.crypto == nil {
+				if item.done != nil {
+					item.done <- errors.New("video writer is not attached to e2e keys")
+				}
 				continue
 			}
-			envelope, err := s.crypto.sealVideo(frame)
+			var envelope []byte
+			var err error
+			if item.end {
+				envelope, err = s.crypto.sealEndOfLane(e2eLaneVideo)
+			} else {
+				envelope, err = s.crypto.sealVideo(item.frame)
+			}
 			if err == nil {
 				ctx, cancel := context.WithTimeout(s.ctx, 100*time.Millisecond)
 				err = s.writeBinary(ctx, envelope)
 				cancel()
+			}
+			if item.done != nil {
+				item.done <- err
+			}
+			if item.end {
+				return
 			}
 			if err != nil {
 				s.setVideoErr(err)
@@ -201,7 +223,7 @@ func (w *wsVideoWriter) WriteFrame(frame []byte) error {
 		timer := time.NewTimer(100 * time.Millisecond)
 		defer timer.Stop()
 		select {
-		case w.sess.videoQueue <- append([]byte(nil), frame...):
+		case w.sess.videoQueue <- wsVideoQueueItem{frame: append([]byte(nil), frame...)}:
 			return nil
 		case <-timer.C:
 			return errVideoDroppedBackpressure
@@ -210,7 +232,7 @@ func (w *wsVideoWriter) WriteFrame(frame []byte) error {
 		}
 	}
 	select {
-	case w.sess.videoQueue <- append([]byte(nil), frame...):
+	case w.sess.videoQueue <- wsVideoQueueItem{frame: append([]byte(nil), frame...)}:
 		return nil
 	default:
 		return errVideoDroppedBackpressure
@@ -218,8 +240,25 @@ func (w *wsVideoWriter) WriteFrame(frame []byte) error {
 }
 
 func (w *wsVideoWriter) Close() error {
-	// Video is a logical lane over the same encrypted WebSocket, not a separate
-	// stream; detaching a subscriber must not close the control plane.
+	// Video shares the WebSocket transport but is still a distinct e2e lane.
+	// Queue its end-of-lane record behind already accepted video so counters and
+	// bytes remain in order, then stop the writer. This does not close control.
+	w.sess.videoCloseOnce.Do(func() {
+		done := make(chan error, 1)
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case w.sess.videoQueue <- wsVideoQueueItem{end: true, done: done}:
+			select {
+			case <-done:
+			case <-time.After(150 * time.Millisecond):
+			case <-w.sess.ctx.Done():
+			}
+		case <-timer.C:
+		case <-w.sess.ctx.Done():
+		}
+		timer.Stop()
+		close(w.sess.videoDone)
+	})
 	return nil
 }
 
@@ -297,7 +336,7 @@ func acceptEncryptedWebSocket(w http.ResponseWriter, r *http.Request, pairing *p
 		cancel:     cancelSession,
 		remote:     r.RemoteAddr,
 		meta:       meta,
-		videoQueue: make(chan []byte, 2),
+		videoQueue: make(chan wsVideoQueueItem, 2),
 		videoDone:  make(chan struct{}),
 	}
 	sess.ctrl = &wsControlChannel{sess: sess, crypto: crypto}
@@ -320,7 +359,7 @@ func newRelayedWSSessionTransport(conn *websocket.Conn, remote string, meta e2eS
 		cancel:     cancel,
 		remote:     remote,
 		meta:       meta,
-		videoQueue: make(chan []byte, 2),
+		videoQueue: make(chan wsVideoQueueItem, 2),
 		videoDone:  make(chan struct{}),
 	}
 	sess.ctrl = &wsControlChannel{sess: sess, crypto: crypto}

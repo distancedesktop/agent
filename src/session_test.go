@@ -306,6 +306,11 @@ func (v *testViewer) start() {
 	v.t.Helper()
 	v.send("start")
 	v.expect("started")
+	if v.video != nil {
+		// Relay v1 uses one WT video stream per end-to-end session. Rejoining a
+		// capture reuses that lane instead of accepting a second stream.
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	vs, err := v.sess.AcceptUniStream(ctx)
@@ -331,22 +336,25 @@ func (v *testViewer) readVideo(n int) {
 	}
 }
 
-// expectVideoEnd drains video until it ends, failing if it is still flowing.
-func (v *testViewer) expectVideoEnd() {
+// expectVideoIdle verifies that detaching from a capture does not close the
+// session-long video lane and does not keep media flowing. Control and video
+// are separate WT streams, so a frame already in flight may arrive after the
+// stopped acknowledgement; drain those, then require one quiet interval.
+func (v *testViewer) expectVideoIdle() {
 	v.t.Helper()
-	v.video.SetReadDeadline(time.Now().Add(5 * time.Second))
+	deadline := time.Now().Add(2 * time.Second)
 	for {
+		v.video.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 		envelope, err := readU32Frame(v.video, e2eMaxPlaintext+32)
 		if err != nil {
-			return
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				v.video.SetReadDeadline(time.Time{})
+				return
+			}
+			v.t.Fatalf("video lane closed or errored after stop: %v", err)
 		}
-		kind, _, err := e2eOpen(v.client.keys.videoA2C, e2eLaneVideo, v.client.videoRecv, envelope)
-		if err != nil {
-			return
-		}
-		v.client.videoRecv++
-		if kind == e2eKindEndOfLane {
-			return
+		if time.Now().After(deadline) {
+			v.t.Fatalf("video continued after stop: %d bytes", len(envelope))
 		}
 	}
 }
@@ -367,7 +375,7 @@ func TestNonOwnerStopOnlyDetachesThatViewer(t *testing.T) {
 
 	viewer.send("stop")
 	viewer.expect("stopped")
-	viewer.expectVideoEnd()
+	viewer.expectVideoIdle()
 
 	owner.expectNo("stream-ended", 200*time.Millisecond)
 	owner.readVideo(4096)
@@ -397,7 +405,7 @@ func TestOwnerStopEndsStreamForEveryone(t *testing.T) {
 	owner.send("stop")
 	owner.expect("stopped")
 	viewer.expect("stream-ended")
-	viewer.expectVideoEnd()
+	viewer.expectVideoIdle()
 	if streamActive() {
 		t.Fatal("stream still active after owner stop")
 	}
@@ -470,7 +478,7 @@ func TestNonOwnerStopPreservesOwnersHeldInput(t *testing.T) {
 	stateMu.Unlock()
 	viewer.send("stop")
 	viewer.expect("stopped")
-	viewer.expectVideoEnd()
+	viewer.expectVideoIdle()
 	stateMu.Lock()
 	preserved := state != nil && state.input == controller
 	stateMu.Unlock()
