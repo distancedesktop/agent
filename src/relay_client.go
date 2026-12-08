@@ -25,6 +25,10 @@ import (
 
 const relayAgentProtocol = "distance-relay-agent-v1"
 
+// relayRegisterAckTimeout bounds registration before heartbeat machinery can
+// start. It is a variable so tests can use a short timeout.
+var relayRegisterAckTimeout = 10 * time.Second
+
 type relayControlConn interface {
 	WriteJSON(any) error
 	ReadJSON() ([]byte, error)
@@ -265,7 +269,26 @@ func (r *relayClient) runTunnel(ctx context.Context, conn relayControlConn) erro
 	if err := t.send(r.registerMessage()); err != nil {
 		return fmt.Errorf("agent-register: %w", err)
 	}
-	raw, err := conn.ReadJSON()
+	type ackReadResult struct {
+		raw []byte
+		err error
+	}
+	ackRead := make(chan ackReadResult, 1)
+	go func() {
+		raw, err := conn.ReadJSON()
+		ackRead <- ackReadResult{raw: raw, err: err}
+	}()
+	var raw []byte
+	var err error
+	select {
+	case result := <-ackRead:
+		raw = result.raw
+		err = result.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(relayRegisterAckTimeout):
+		return errors.New("register-ack read timed out")
+	}
 	if err != nil {
 		return fmt.Errorf("register-ack read: %w", err)
 	}

@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -262,5 +264,37 @@ func TestValidateRelayEnrollmentKeepsEnrolledOriginWithExtras(t *testing.T) {
 	}
 	if !relayURLOwned(cfg, "https://relay-backup.example/v1/data/wt") {
 		t.Fatalf("additional relay missing from dial-back allowlist: %#v", cfg.RelayOrigins)
+	}
+}
+
+type blockingRelayControlConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blockingRelayControlConn) WriteJSON(any) error { return nil }
+func (c *blockingRelayControlConn) ReadJSON() ([]byte, error) {
+	<-c.closed
+	return nil, errors.New("closed")
+}
+func (c *blockingRelayControlConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func TestRelayRegisterAckWaitTimesOut(t *testing.T) {
+	oldTimeout := relayRegisterAckTimeout
+	relayRegisterAckTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { relayRegisterAckTimeout = oldTimeout })
+	cfg := &relayEnrollmentConfig{BaseURL: "https://relay.example", EnrollmentToken: "ent", HostID: "host"}
+	client := newRelayClient(cfg, nil, nil)
+	conn := &blockingRelayControlConn{closed: make(chan struct{})}
+	started := time.Now()
+	err := client.runTunnel(context.Background(), conn)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("runTunnel err=%v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("register-ack timeout took %s", elapsed)
 	}
 }
