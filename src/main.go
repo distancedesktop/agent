@@ -334,6 +334,13 @@ func main() {
 			return directEndpointAdvertisements(boundWTPort, *httpAddr, *webAddr, certHash, nextCertHash, cm != nil, enrollment.EndpointHints)
 		}
 		relay = newRelayClient(enrollment, pairing, endpoints)
+		relay.transports = []string{"wt", "wrtc"}
+		if *httpAddr != "" {
+			relay.transports = append(relay.transports, "ws")
+		}
+		if *webAddr != "" {
+			relay.transports = append(relay.transports, "wss")
+		}
 		go relay.run(context.Background())
 	}
 	if cm != nil {

@@ -125,6 +125,7 @@ type relayClient struct {
 	cfg        *relayEnrollmentConfig
 	pairing    *pairingService
 	endpoints  func() []map[string]any
+	transports []string
 	version    string
 	httpClient *http.Client // nil means http.DefaultClient; tests may install a CA-aware client
 
@@ -141,13 +142,14 @@ type relayClient struct {
 
 func newRelayClient(cfg *relayEnrollmentConfig, pairing *pairingService, endpoints func() []map[string]any) *relayClient {
 	return &relayClient{
-		cfg:       cfg,
-		pairing:   pairing,
-		endpoints: endpoints,
-		version:   "0.1.0",
-		sessions:  map[string]relaySessionMeta{},
-		attempts:  map[string]*relayedAttempt{},
-		rtcs:      map[string]*rtcAnswerer{},
+		cfg:        cfg,
+		pairing:    pairing,
+		endpoints:  endpoints,
+		transports: []string{"wt", "wrtc", "ws", "wss"},
+		version:    "0.1.0",
+		sessions:   map[string]relaySessionMeta{},
+		attempts:   map[string]*relayedAttempt{},
+		rtcs:       map[string]*rtcAnswerer{},
 	}
 }
 
@@ -242,7 +244,7 @@ func (r *relayClient) registerMessage() map[string]any {
 		"enrollment_token": r.cfg.EnrollmentToken,
 		"name":             r.cfg.Name,
 		"agent_version":    r.version,
-		"transports":       []string{"wt", "wrtc", "ws", "wss"},
+		"transports":       append([]string(nil), r.transports...),
 		"direct_endpoints": endpoints,
 	}
 }
