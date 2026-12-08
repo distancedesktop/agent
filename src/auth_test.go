@@ -229,3 +229,31 @@ func TestWTPairedViewerStreams(t *testing.T) {
 		t.Fatalf("expected keyframe record flags=%#x len=%d payloadlen=%d", record[0], len(record), n)
 	}
 }
+
+func TestWTUnauthenticatedHandshakeTimesOut(t *testing.T) {
+	oldTimeout := wtE2EHandshakeTimeout
+	wtE2EHandshakeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { wtE2EHandshakeTimeout = oldTimeout })
+	base, _, _ := startAuthTestAgent(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}}}
+	defer d.Close()
+	_, sess, err := d.Dial(ctx, base, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer sess.CloseWithError(0, "test done")
+	ctrl, err := sess.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	_ = ctrl.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := readU32Frame(ctrl, e2eMaxHandshake); err == nil {
+		t.Fatal("unauthenticated WT stream unexpectedly produced data")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("unauthenticated WT handshake was not bounded by agent timeout; read error after %s", elapsed)
+	}
+}

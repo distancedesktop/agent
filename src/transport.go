@@ -34,6 +34,10 @@ type e2eSessionMeta struct {
 	Direct          bool
 }
 
+// wtE2EHandshakeTimeout bounds the unauthenticated phase of a WebTransport
+// session. It is a variable so tests can use a short timeout.
+var wtE2EHandshakeTimeout = 10 * time.Second
+
 type controlChannel interface {
 	ReadMessage() ([]byte, error)
 	WriteMessage([]byte) error
@@ -120,11 +124,18 @@ func (t *wtSessionTransport) E2EMetadata() e2eSessionMeta {
 // AcceptControl accepts the first bidirectional stream and runs the complete
 // distance-e2e-v1 server handshake on it before any application traffic.
 func (t *wtSessionTransport) AcceptControl() (controlChannel, error) {
+	handshakeTimer := time.AfterFunc(wtE2EHandshakeTimeout, func() {
+		_ = t.sess.CloseWithError(0, "e2e handshake timeout")
+	})
+	defer handshakeTimer.Stop()
 	stream, err := t.sess.AcceptStream(t.sess.Context())
 	if err != nil {
 		return nil, err
 	}
 	reader := bufio.NewReader(stream)
+	handshakeDeadline := time.Now().Add(wtE2EHandshakeTimeout)
+	_ = stream.SetReadDeadline(handshakeDeadline)
+	_ = stream.SetWriteDeadline(handshakeDeadline)
 	clientHelloRaw, err := readU32Frame(reader, e2eMaxHandshake)
 	if err != nil {
 		return nil, err
@@ -148,6 +159,8 @@ func (t *wtSessionTransport) AcceptControl() (controlChannel, error) {
 	if err := writeU32Frame(stream, serverAuthEnvelope); err != nil {
 		return nil, err
 	}
+	_ = stream.SetReadDeadline(time.Time{})
+	_ = stream.SetWriteDeadline(time.Time{})
 	t.meta = e2eSessionMeta{
 		DeviceID:        hs.ClientHello.DeviceID,
 		HostID:          hs.ClientHello.HostID,
