@@ -331,7 +331,7 @@ func main() {
 	var relay *relayClient
 	if enrollmentConfigured {
 		endpoints := func() []map[string]any {
-			return directEndpointAdvertisements(boundWTPort, *httpAddr, *webAddr, certHash, nextCertHash, cm != nil, enrollment.EndpointHints)
+			return directEndpointAdvertisements(*addr, boundWTPort, *httpAddr, *webAddr, certHash, nextCertHash, cm != nil, enrollment.EndpointHints)
 		}
 		relay = newRelayClient(enrollment, pairing, endpoints)
 		relay.transports = []string{"wt", "wrtc"}
